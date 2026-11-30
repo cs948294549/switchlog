@@ -105,6 +105,27 @@ class SyslogRule(object):
             return self.pattern_reg is not None and bool(self.pattern_reg.search(body))
         return True
 
+    def match_mnemonic(self, mnemonic, body):
+        """
+        批量规则的 mnemonic 判据：mnemonic 剥出来了、exact 表又没接住时，
+        pattern 对 mnemonic 串本身做子串/正则匹配（不是对正文）。
+
+        典型用法是抹掉 FAC 段里的槽位号：pattern='ACLQOS_OVER_THRESHOLD'
+        一次接住 'ACLQOS-SLOT1-4-...' 和 'ACLQOS-SLOT2-4-...'，不用每个
+        槽位、每个严重度各配一条 exact。
+
+        body_match 照样生效（同一批 mnemonic 里要分方向时用）；exact 类型
+        的规则没有 pattern 可判，直接不命中 —— 它们在 mnemonic 非空时
+        本来就走 exact 表
+        """
+        if self.body_match and self.body_match not in body:
+            return False
+        if self.match_type == MATCH_CONTAINS:
+            return bool(self.pattern) and self.pattern in mnemonic
+        if self.match_type == MATCH_REGEX:
+            return self.pattern_reg is not None and bool(self.pattern_reg.search(mnemonic))
+        return False
+
     def extract_object(self, body):
         """
         按本行的 object_regex 抽对象。同一事件码下不同 mnemonic 正文格式不同，
@@ -128,15 +149,18 @@ class RuleIndex(object):
     规则一改整体失效。
 
         exact  dict[(vendor, mnemonic)] -> [rule, ...]   按 priority, rule_id 排
-        fuzzy  mnemonic 为空的规则，按 priority 升序，只对剥不出 mnemonic 的报文跑
+        fuzzy  mnemonic 为空的批量规则，按 priority 升序。两种报文都会跑：
+               剥不出 mnemonic 的整个正文，以及剥出 mnemonic 但 exact 表
+               没接住的报文（此时 pattern 判的是 mnemonic 串）
     """
 
-    __slots__ = ("exact", "fuzzy", "version", "total")
+    __slots__ = ("exact", "fuzzy", "version", "total", "_fuzzy_by_vendor")
 
     def __init__(self, rows, version):
         self.version = version
         self.exact = {}
         self.fuzzy = []
+        self._fuzzy_by_vendor = {}
         self.total = 0
         for row in rows or []:
             rule = SyslogRule(row)
@@ -166,7 +190,17 @@ class RuleIndex(object):
         return rules or shared
 
     def fuzzy_candidates(self, vendor):
-        return [rule for rule in self.fuzzy if rule.vendor in (ANY_VENDOR, vendor)]
+        """
+        某厂商的批量规则，按厂商缓存成元组。
+        未命中日志（UNKNOWN_MNEMONIC 的源头）每条都要走这里，
+        原来每次 list comprehension 新建一个列表，高频时纯属白花
+        """
+        cached = self._fuzzy_by_vendor.get(vendor)
+        if cached is None:
+            cached = tuple(rule for rule in self.fuzzy
+                           if rule.vendor in (ANY_VENDOR, vendor))
+            self._fuzzy_by_vendor[vendor] = cached
+        return cached
 
 
 class SyslogParser(object):
@@ -327,16 +361,26 @@ class SyslogParser(object):
         候选只有一条且没配 body_match / pattern 时直接返回，不碰正文；
         多条时按 priority 升序逐条判 body_match，命中即停
         （Comware 的 PHY_UPDOWN：同一 mnemonic，up 和 down 只差在正文）。
-        mnemonic 剥不出来时才走 fuzzy，对真没见过的报文做兜底匹配。
+
+        剥不出 mnemonic：fuzzy 规则判正文。
+        剥出 mnemonic 但 exact 表没接住：fuzzy 规则改判 mnemonic 串，
+        接住 FAC 段带槽位号这类"同一事件、mnemonic 有变体"的报文。
+        exact 永远优先，批量规则只在它后面兜底。
         """
+        # ===== 批量规则兜底：exact 表没接住时按 mnemonic 串再判一次 =====
         if mnemonic:
             rules = self._candidates(index, vendor, mnemonic)
             if len(rules) == 1 and rules[0].match_type == MATCH_EXACT \
                     and not rules[0].body_match:
                 return rules[0]
-        else:
-            rules = index.fuzzy_candidates(vendor)
-        for rule in rules:
+            for rule in rules:
+                if rule.match_body(body):
+                    return rule
+            for rule in index.fuzzy_candidates(vendor):
+                if rule.match_mnemonic(mnemonic, body):
+                    return rule
+            return None
+        for rule in index.fuzzy_candidates(vendor):
             if rule.match_body(body):
                 return rule
         return None

@@ -216,6 +216,12 @@ IF_DOWN 的候选链   corp rsw -> csw -> rsw -> IF_DOWN 默认 -> *
 - `body_match` 必须抄现网正文的原字符串。H3C 是 `changed to down.`，
   华为是 `turned into DOWN state.`，按手册写法臆造会整条规则不命中
 
+`mnemonic=''` 的批量规则（`match_type=contains/regex`）两种报文都会跑：
+剥不出 mnemonic 的判整段正文；剥得出但 exact 表没接住的，`pattern` 改判
+mnemonic 串本身。后者专治 FAC 段带槽位号/严重度的变体
+（`ACLQOS-SLOT1-4-ACLQOS_OVER_THRESHOLD` 这类），一条规则接住所有槽位，
+不用逐条枚举。exact 规则永远先判，批量规则只兜底。
+
 ## 几个刻意的设计
 
 **同一设备的日志固定落到同一个 worker**（按 IP hash 分区）。这不是优化，

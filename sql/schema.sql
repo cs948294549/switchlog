@@ -719,7 +719,28 @@ VALUES
 ('CRC_ERROR', 'raise', 'interface', 21600, 1, 'CRC_ERROR_CLEAR',
  '接口CRC错误率超阈值。通常是光模块劣化/网线问题/双工不匹配，需查物理层。窗口6h同IF_DOWN，换模块/改线的处理周期'),
 ('CRC_ERROR_CLEAR', 'clear', 'interface', 21600, 1, '',
- 'CRC错误率恢复，按CRC_ERROR的指纹回关告警');
+ 'CRC错误率恢复，按CRC_ERROR的指纹回关告警'),
+-- 非认证/不支持的光模块（cisco_nx 两条 mnemonic，现网量第一第二）。
+-- 和 SFP_HEALTH 分开：那个是 DDM 读数越限（模块在劣化），这个是
+-- "模块型号设备不认"，链路可能根本起不来，也可能跑得好好的只是没过
+-- 兼容性认证。两件事混在一个码里，看板上分不清该换模块还是该查资产。
+--
+-- stateless：没有恢复日志（换成原厂模块设备不会打"现在支持了"）。
+-- window 1800 沿用 SFP_HEALTH：模块类日志插一次刷好几条，窗口给长。
+-- 定级配 ignore，理由见定级表那行
+('SFP_UNQUALIFIED',  'stateless', 'interface', 1800, 1, '',
+ '光模块非原厂/不支持。和SFP_HEALTH分开：那个是DDM读数越限(劣化)，这个是型号不被认(资产问题)'),
+-- 内核级故障：soft lockup（某个 CPU 核被内核态任务卡住不放，样例是
+-- kworker/2 卡 22 秒）或 kernel panic - not syncing。控制面真卡死，
+-- 期间协议报文收发都可能超时。
+--
+-- object_type=none 不抽 CPU 号：一次 lockup 常连带几个核一起报，
+-- 抽 CPU#N 会把一次故障拆成好几条告警。一台设备一条就够。
+-- stateless：内核不会打"恢复了"，靠窗口静默自动恢复。
+-- window 3600：一次 panic 会连着打好几条（BUG: soft lockup / Kernel panic /
+-- END: PANIC REPORT GENERATED），给长避免同一次故障拆成多段
+('KERNEL_FAULT',     'stateless', 'none',      3600, 1, '',
+ '内核级故障：soft lockup(某CPU核被卡住不放)或kernel panic/hung tasks。控制面卡死，期间协议报文可能超时');
 
 -- ============================================================
 -- 种子数据：事件定级
@@ -853,6 +874,21 @@ VALUES
 -- 匹配，不是链路直接中断（不到P1的紧急程度），但要能被看到及时排查物理层
 ('CRC_ERROR', '', '', 2, '', 100,
  '接口CRC错误率超阈值。光模块劣化/网线问题/双工不匹配的典型信号，需排查物理层'),
+-- 光模块非原厂/不支持：配 ignore，只归档不告警。判断同 OPTMOD/4/PHONY_MODULE
+-- （那条是直接拉黑的 H3C 对应写法）—— 设备声明不保证兼容性，但模块在跑着，
+-- 不是"当下的网络故障"，没有人会半夜起来换一颗能用的模块。
+--
+-- 没配黑名单而是配 ignore：这是资产信息，有回溯价值。哪天这个口出
+-- 丢包/闪断，第一个该排除的嫌疑就是这颗非认证模块，日志拦掉就查不了了。
+-- 现网量 21+19=40 条是缺口清单里最大的两项，正常告警会直接刷满看板
+('SFP_UNQUALIFIED',   '', '', 3, 'ignore', 100,
+ '光模块非原厂/不支持。设备不保证兼容性但链路在跑，不是即时故障。留日志用于回溯该口丢包/闪断时的模块嫌疑'),
+-- 内核 soft lockup：P2。控制面被卡住期间协议报文收发可能超时，
+-- 但业务转发走硬件转发表、不经 CPU，所以不是 P1 的"业务已中断"。
+-- 不配 ignore：这是设备自身要出问题的信号，7 条集中在少数几台，
+-- 反复出现就该报修或升级版本
+('KERNEL_FAULT',      '', '', 2, '',       100,
+ '内核soft lockup / kernel panic hung tasks。给P2：控制面卡死但硬件转发不受影响，反复出现需报修/升版本'),
 -- 全局兜底。唯一允许匹配全网所有事件的规则，删了会打 error
 ('*',        '', '',           3, '',       999,
  '全局兜底。没写专门规则的事件码都是P3，加载时查不到这行会打error');
@@ -1072,6 +1108,35 @@ VALUES
 ('huawei', 'IFPDT/4/IF_STATE', 'exact', '', 'turned into UP',
  'IF_UP', 'Interface\\s+(\\S+?)\\s+has', 100,
  '同PORTDOWNINFO成对的up写法'),
+-- 华为 Eth-Trunk 成员口掉线的两条伴生日志，都归 IF_DOWN。
+-- 一次成员口 down，rsw1_poe_corp_hz_m11_1.111 同时打三条：
+--   IFNET/3/PHY_UPDOWN            物理层（已配，抽 XGigabitEthernet0/0/1）
+--   LACP/3/LAG_DOWN_REASON_EVENT  LACP 视角，Reason=PortDown
+--   TRUNK/5/MEMBER_DOWN           聚合口视角，Reason=physical status down
+--
+-- 关键是对象必须抽成**同一个字符串**才能收敛成一条告警：这两条正文的
+-- 键值对里 PortName=XGigabitEthernet0/0/1 用的是接口全名，和 PHY_UPDOWN
+-- 正文里的 'The interface XGigabitEthernet0/0/1 has turned into DOWN'
+-- 抽出来一字不差（已实测）-> 同指纹 -> 一次掉线一行告警、counter=3。
+--
+-- 这正是 H3C 那条 LAGG/6/LAGG_INACTIVE_PHYSTATE 做不到所以被拉黑的事：
+-- 华三的聚合日志写接口缩写名（XGE1/0/49），而 IFNET 那边写全名
+-- （Ten-GigabitEthernet1/0/49），两个指纹。华为这边三条写法一致，
+-- 所以能并进来。详见 syslog_black_list 里 LAGG 那条的注释。
+--
+-- 对象抽的是成员口而不是 TrunkName：和 cisco 侧 ETH_PORT_CHANNEL-5-PORT_DOWN
+-- 的选择一致（"对象是成员口，不是LAG"），而且抽 Eth-Trunk1 的话和
+-- PHY_UPDOWN 就不同指纹了。
+--
+-- 恢复侧不配：这两条的 up 对端（LAG_UP_REASON_EVENT / MEMBER_UP）现网
+-- 还没出现，而 PHY_UPDOWN 的 'turned into UP' 已经能按同指纹回关，
+-- 不缺恢复路径。真出现了再按同样的 PortName 正则补两条归 IF_UP 即可
+('huawei', 'LACP/3/LAG_DOWN_REASON_EVENT', 'exact', '', '',
+ 'IF_DOWN', 'PortName=([^,)\\s]+)', 100,
+ '(TrunkName=Eth-Trunk1, PortName=XGigabitEthernet0/0/1, Reason=PortDown)。抽成员口全名，与IFNET/3/PHY_UPDOWN同指纹'),
+('huawei', 'TRUNK/5/MEMBER_DOWN', 'exact', '', '',
+ 'IF_DOWN', 'PortName=([^,)\\s]+)', 100,
+ '(TrunkName=Eth-Trunk1, PortName=XGigabitEthernet0/0/1, Reason=physical status down)。和LAG_DOWN_REASON_EVENT同一次掉线的另一个视角，同指纹'),
 -- 各家写法一致的用 vendor='*' 一行覆盖
 ('*', 'ETHPORT-5-IF_UP', 'exact', '', '',
  'IF_UP', 'Interface\\s+([^\\s,(]+)', 100,
@@ -1210,17 +1275,36 @@ VALUES
 -- l1_prepare.strip_mnemonic 的正则在斜杠最后一段碰到空格就截断，
 -- "DEV/1/FAN STATE CHANGES TO FAILURE" 实际剥出来的是 "DEV/1/FAN"，
 -- 要靠 body_match 认后面的 STATE CHANGES TO FAILURE 才能区分故障/恢复。
--- 只配了 FAILURE，恢复日志样例还没拿到，先不配 PSU_OK，
--- 等现网出现"FAN STATE CHANGES TO NORMAL"之类的回显再补
+--
+-- 恢复侧（NORMAL / RECOVERED）本次改动已补上，就在下面 —— 这是原来
+-- 注释里"等现网出现 FAN STATE CHANGES TO NORMAL 之类的回显再补"等的
+-- 那批样例，2026-11-30 从 10.39.240.39 的缺口清单里拿到
 ('h3c', 'DEV/1/FAN', 'exact', '', 'STATE CHANGES TO FAILURE',
  'PSU_FAIL', 'fan ID is\\s+(\\d+)', 100,
  '%%10DEV/1/FAN STATE CHANGES TO FAILURE(t):-DevIP=10.39.240.32; Trap ...<hh3cfanfailure>: fan ID is 1'),
+-- 上面那条的恢复对端，归 PSU_OK。object_regex 和故障侧**一字不差**
+-- （都抽 fan ID 后面的数字）-> 同指纹 -> L6 按 raise_code 换算后落到
+-- PSU_FAIL 那一段上，把 open 翻成 clear。
+-- 这是 H3C 风扇告警的第一条可用回关路径：在此之前 DEV/1/FAN、
+-- DEV/4/FAN 开出来的 PSU_FAIL 只能等 cisco 那条 NOHMS_PS_RECOVERED，
+-- 而那条在华三设备上永远不会出现，等于永久 open
+('h3c', 'DEV/1/FAN', 'exact', '', 'STATE CHANGES TO NORMAL',
+ 'PSU_OK', 'fan ID is\\s+(\\d+)', 100,
+ '%%10DEV/1/FAN STATE CHANGES TO NORMAL(t):-DevIP=10.39.240.39; Trap ...<hh3cFanNormal>: fan ID is 1，按PSU_FAIL的指纹回关'),
 -- H3C 风扇故障的第二套 mnemonic：DEV/1/FAN 是 trap、DEV/4/FAN 是日志，
 -- 同一次故障两条一起打。抽出的 fan ID 相同 -> 同一指纹 -> 只出一条告警。
 -- mnemonic 同样只能填到 DEV/4/FAN（空格截断），靠 body_match 认 FAILED
 ('h3c', 'DEV/4/FAN', 'exact', '', 'FAN FAILED',
  'PSU_FAIL', 'Fan\\s+(\\d+)\\s+failed', 100,
  '%%10DEV/4/FAN FAILED(l):-DevIP=10.39.240.33;   Fan 1 failed.'),
+-- DEV/4/FAN 的恢复对端。body_match 用 'FAN RECOVERED'（和故障侧的
+-- 'FAN FAILED' 互斥，实测两条正文不会交叉命中）。
+-- object_regex 是 'Fan\\s+(\\d+)\\s+recovered' 而不是直接抄故障侧的
+-- '...failed'：正文的动词变了，抄过来抽不出对象。抽出的数字和故障侧
+-- 一致（都是风扇编号）-> 同指纹 -> 关得掉
+('h3c', 'DEV/4/FAN', 'exact', '', 'FAN RECOVERED',
+ 'PSU_OK', 'Fan\\s+(\\d+)\\s+recovered', 100,
+ '%%10DEV/4/FAN RECOVERED(l):-DevIP=10.39.240.39; Fan 1 recovered.，按PSU_FAIL的指纹回关'),
 -- H3C 电源故障，并入PSU_FAIL（不单独定级，维持event_code原有的P2）
 ('h3c', 'DEV/2/POWER_FAILED', 'exact', '', '',
  'PSU_FAIL', 'Power\\s+(\\d+)\\s+failed', 100,
@@ -1233,6 +1317,26 @@ VALUES
 ('cisco_nx', 'PLATFORM-2-PS_ABSENT', 'exact', '', '',
  'PSU_FAIL', 'Power supply\\s+(\\d+)', 100,
  'Power supply 2 is absent/shutdown, ps-redundancy might be affected'),
+-- 电源在位但没输出（"detected but shutdown"）。语义等同 PS_ABSENT ——
+-- 这一路电源不供电了，冗余已经降级，所以并入 PSU_FAIL 不单独成码。
+-- 正文格式和 PS_ABSENT 完全一致，object_regex 照抄 -> 同指纹 ->
+-- 同一个电源的 PS_FAIL / PS_ABSENT / PS_DETECT / PFMA / NOHMS 五条
+-- 收敛成一行告警，NOHMS_PS_RECOVERED 一条就能关掉
+('cisco_nx', 'PLATFORM-2-PS_DETECT', 'exact', '', '',
+ 'PSU_FAIL', '[Pp]ower supply\\s+(\\d+)', 100,
+ 'Power supply 2 detected but shutdown (Serial number DCA201640MD)，在位但不供电，语义同PS_ABSENT'),
+-- 电源容量变化。并入 PSU_FAIL 的理由：正文自己说了 "possibly due to
+-- On/Off or power cable removal/insertion" —— 容量变了就是这一路电源
+-- 被插拔/开关过，和上面那几条是同一件事的不同子系统视角。
+--
+-- object_regex 必须单独写：这条的正文是 'Power supply PS2'（带 PS 前缀），
+-- 上面那几条是 'Power supply 2'。直接抄 '[Pp]ower supply\\s+(\\d+)'
+-- 在这条上抽不出对象（PS2 的 P 不是数字），对象为空就和故障侧不同指纹，
+-- 拔一次电源会多出一行告警。写成 PS(\\d+) 抽出纯数字 '2'，和其余四条
+-- 对齐（这正是 SKILL.md 说的"不能照抄正则，要对着正文实测"）
+('cisco_nx', 'PLATFORM-2-PS_CAPACITY_CHANGE', 'exact', '', '',
+ 'PSU_FAIL', '[Pp]ower supply\\s+PS(\\d+)', 100,
+ 'Power supply PS2 changed its capacity. possibly due to On/Off or power cable removal/insertion (Serial number DCA201640MD)。正文带PS前缀，正则单独写才能和PS_FAIL同指纹'),
 -- 同一次电源故障在 cisco_nx 上还会由另外两个子系统各打一条，FACILITY
 -- 段和 PLATFORM 完全不同（PFMA = 平台管理，NOHMS = 硬件健康监控），
 -- 剥出来是三个不同的 mnemonic，dict 查不到彼此，必须各配一套：
@@ -1319,6 +1423,23 @@ VALUES
 ('cisco_nx', 'ETHPORT-3-IF_SFP_ALARM', 'exact', '', '',
  'SFP_HEALTH', 'Interface\\s+([^\\s,]+),', 100,
  'Interface Ethernet1/9, High Rx Power Alarm'),
+-- 非认证/不支持的光模块，两条 mnemonic 归同一个 SFP_UNQUALIFIED。
+-- 不并进 SFP_HEALTH：那个码是 DDM 读数越限（模块在劣化，该换），
+-- 这个是型号不被设备认（资产/采购问题，不一定影响转发）。
+--
+-- object_regex 写 'interface\\s+...' 小写开头、不带尾部逗号 ——
+-- 这两条正文是 "on interface Ethernet1/49 is not supported"，
+-- 接口名在句中、后面跟空格，上面 SFP_HEALTH 那条 'Interface\\s+([^\\s,]+),'
+-- 要求大写 I 且必须有逗号结尾，在这两条正文上抽不出来。
+-- 字符类同时排掉逗号和左括号，和 IF_DOWN 那套对齐，这样同一个口的
+-- SFP_UNQUALIFIED 和 IF_DOWN 抽出的名字格式一致（虽然是两个事件码、
+-- 本来就不该同指纹，但排查时看板上两行的对象字段能对上）
+('cisco_nx', 'ETHPORT-3-IF_UNSUPPORTED_TRANSCEIVER', 'exact', '', '',
+ 'SFP_UNQUALIFIED', 'interface\\s+([^\\s,(]+)', 100,
+ 'Transceiver on interface Ethernet1/49 is not supported，设备完全不支持这个型号'),
+('cisco_nx', 'ETHPORT-4-IF_NON_QUALIFIED_TRANSCEIVER', 'exact', '', '',
+ 'SFP_UNQUALIFIED', 'interface\\s+([^\\s,(]+)', 100,
+ 'Non-qualified transceiver on interface Ethernet1/16 was detected，能用但没过兼容性认证。和UNSUPPORTED同码：都是型号问题，严重度差别交给人看'),
 -- H3C Comware9 光模块 warning 档，OCCUR/CLEAR 成对。对象取 PhysicalName
 -- 而不是 RelativeResource 里的 interface：同一个口两种写法
 -- (FourHundredGigE1/0/57 vs 400GE1/0/57)，混用会出两个指纹。
@@ -1330,54 +1451,41 @@ VALUES
 ('h3c', 'OPTMOD/4/OPTICAL_WARNING_CLEAR', 'exact', '', '',
  'SFP_WARN_CLEAR', 'PhysicalName=([^\\s,)]+)', 100,
  'ErrorCode=600010 Reason=Transceiver voltage decreased to the normal range，按SFP_WARN的指纹回关'),
--- ---------- 以下两条 mnemonic 留空，只对剥不出 mnemonic 的报文生效 ----------
+-- ---------- 批量规则：mnemonic 非空、但 exact 表没接住时按 mnemonic 子串兜底 ----------
 --
--- 这两条不得不走 fuzzy：它们的 header 格式 strip_mnemonic 剥不出来。
--- 正则 #1 的 FAC 段和正则 #2 的模块段都是 [A-Za-z][A-Za-z0-9_]*，
--- 不收中划线，所以 "TAHUSD-SLOT1" 和 "FWM-ETH" 都过不去，mnemonic 是空串，
--- 按 mnemonic 配的规则永远查不到它们。
+-- l3_parser._pick() 的判定顺序：exact 表先查，没命中才把下面这些
+-- mnemonic='' 的 contains/regex 规则拿去对 mnemonic 串做匹配
+-- （Rule.match_mnemonic，判的是 mnemonic 字段，不是正文）。
+-- 剥不出 mnemonic 的报文仍然按正文匹配，和以前一样。
 --
--- 本该改 l1_prepare 的正则把中划线收进去，但那是全量报文的热路径，
--- 一动所有日志的 mnemonic 都可能变，现有规则得全部重核。
--- 先用 fuzzy 接住，等有一轮完整回归再动 L1。
+-- 为什么需要它：这两条的 FAC 段带槽位号和严重度
+-- （'TAHUSD-SLOT1-4-...' / 'ACLQOS-SLOT1-4-...'），exact 就得每个槽位、
+-- 每个严重度各配一条。批量规则一条接住所有变体。
 --
--- 代价可控：fuzzy_candidates 只在 mnemonic 为空时才跑。现网样本
--- 38/660 条无 mnemonic（5.8%），其中 10 条 "last message repeated"
--- 已被 L2 黑名单在更前面拦掉，真正走到这里的是 28 条。
+-- 2026-11-30 之前这里配的是同样两条规则，但当时 _pick() 只在 mnemonic
+-- 为空时才查 fuzzy 表；实测这两条 mnemonic 能完整剥出来（走
+-- MNEMONIC_REGS 第 1 条，Cisco 两/三段式收中划线），所以从配上那天起
+-- 就没生效过，日志一直落 UNKNOWN_MNEMONIC。当次修的是 _pick 的兜底
+-- 逻辑，规则本身没动。
 --
--- !! 发现一个和下面FWM-ETH改动无关的既有问题，先记录不处理：
--- l3_parser.py 的 _pick() 是"mnemonic非空就只查exact候选表，完全不碰
--- fuzzy表"（见该文件_pick方法）。但下面这条 BUFFER_THRESHOLD_EXCEEDED
--- 和ACLQOS_OVER_THRESHOLD(下一条)用的FAC段'TAHUSD-SLOT1'/'ACLQOS-SLOT1'
--- 实际走的是MNEMONIC_REGS第1条正则（Cisco两/三段式，本来就收中划线），
--- 剥出来不是空串，是完整的'TAHUSD-SLOT1-4-BUFFER_THRESHOLD_EXCEEDED'
--- 这种三段式字符串——不满足"mnemonic为空"的前提，fuzzy规则根本不会被
--- 查到。这两条从配上那天起大概率一直没生效，这两类日志应该一直在落
--- UNKNOWN_MNEMONIC。要修的话应该把下面两条改成exact、mnemonic填完整
--- 三段式字符串，和FWM-ETH这次的处理方式一样
+-- 缓存池超 90%。pattern 用 BUFFER_THRESHOLD_EXCEEDED 不用 'TAHUSD'：
+-- 后者会把该 FAC 段下所有消息吞掉，那些还没见过，留着进缺口清单。
+-- 现网这条大部分已被 L2 黑名单（scope=message, BUFFER_THRESHOLD_EXCEEDED）
+-- 拦掉，规则留着当开关，见文件末尾"死码清单"
 ('cisco_nx', '', 'contains', 'BUFFER_THRESHOLD_EXCEEDED', '',
  'BUFFER_THRESHOLD', 'Module\\s+(\\d+)', 300,
- '%TAHUSD-SLOT1-4-BUFFER_THRESHOLD_EXCEEDED: Module 1 Instance 0 Pool-group buffer 90 percent threshold is exceeded!（FAC段含中划线，mnemonic剥不出——存疑，见上方注释）'),
--- hwMflpVlanLoopAlarm_clear/_active 原来在这里走fuzzy（FWM-ETH是
--- Comware/分隔式，走MNEMONIC_REGS第2条正则，原来不收中划线，mnemonic
--- 剥出来是真的空串，和上面两条不是一回事）。l1_prepare.py 已经把
--- 第2条正则的FAC段也收了中划线，现在能正常剥出mnemonic，两条改成
--- exact挂到下面 FEI/4/hwMflpVlanLoopPeriodicTrap 旁边了，这里不用再配
---
--- TCAM 水线，和上面BUFFER_THRESHOLD_EXCEEDED同一个问题：'ACLQOS-SLOT1'
--- 也走第1条正则，剥出来是完整的'ACLQOS-SLOT1-4-ACLQOS_OVER_THRESHOLD'，
--- 不是空串，这条fuzzy大概率同样没生效过
---
--- object_regex 留空，不抽对象：正文里的 Inst/Tcam/Bank 是硬件位置，
--- 对排查没用 —— 要知道哪个区域满了得登设备看
+ '%TAHUSD-SLOT1-4-BUFFER_THRESHOLD_EXCEEDED: Module 1 Instance 0 Pool-group buffer 90 percent threshold is exceeded!'),
+-- TCAM 水线。object_regex 留空，不抽对象：正文里的 Inst/Tcam/Bank 是
+-- 硬件位置，对排查没用 —— 要知道哪个区域满了得登设备看
 -- show hardware access-list resource utilization。一台设备一条就够。
 --
 -- pattern 用 ACLQOS_OVER_THRESHOLD 不用 'ACLQOS'：后者会把这个模块的
 -- 其它消息一起吞掉，那些还没见过，留着进缺口清单。
--- 已核对与现有 4 条 fuzzy 无交叉误命中
+-- 现网样例（2026-11-30）：%ACLQOS-SLOT1-4-ACLQOS_OVER_THRESHOLD:
+-- Inst 0 Tcam 2 Bank 0's (IPV4 RACL [racl]) usage has reached its threshold
 ('cisco_nx', '', 'contains', 'ACLQOS_OVER_THRESHOLD', '',
  'TCAM_THRESHOLD', '', 300,
- '%ACLQOS-SLOT1-4-ACLQOS_OVER_THRESHOLD: Inst 0 Tcam 2 Bank 0 (IPV4 RACL [racl]) usage has reached its threshold（FAC段含中划线，mnemonic剥不出）');
+ '%ACLQOS-SLOT1-4-ACLQOS_OVER_THRESHOLD: Inst 0 Tcam 2 Bank 0 (IPV4 RACL [racl]) usage has reached its threshold');
 
 -- ============================================================
 -- 种子数据：TACACS认证失败 / VLAN挂起 / 设备重启 / 接口丢包（4条）
@@ -1395,10 +1503,60 @@ VALUES
 ('cisco_nx', 'ETHPORT-3-IF_ERROR_VLANS_SUSPENDED', 'exact', '', '',
  'VLAN_SUSPENDED', 'Interface\\s+([^\\s,(]+)', 100,
  'VLANs 22 on Interface port-channel21 are being suspended. (Reason: Vlan is not allowed on Peer-link)'),
+-- VLAN 挂起的恢复日志（"are removed from suspended state"）。并入
+-- VLAN_SUSPENDED 同一个码，**不新开 VLAN_SUSPEND_CLEAR**（用户确认）。
+--
+-- 为什么不配成 clear 码：VLAN_SUSPENDED 是 stateless，靠窗口静默自动
+-- 恢复。要让这条日志真去回关，得先把 VLAN_SUSPENDED 改成 raise，而
+-- raise 类一旦恢复日志缺失（恢复发生在进程停机期间、或者挂起超过
+-- window_sec 才恢复）就是一行永久 open 的假告警，l7 的 sweep() 不碰
+-- raise 类。为一条日志换来这个风险不值。
+--
+-- 并入之后的实际效果：object_regex 和挂起侧一字不差（都抽
+-- port-channel4000，已实测）-> 同指纹 -> 恢复这条落在挂起那一段里只是
+-- counter +1，不多出一行告警。看板上仍是一行"VLAN挂起"，
+-- 窗口静默后自动转恢复。想知道具体哪一刻恢复的，查 alarm_log 的原文
+('cisco_nx', 'ETHPORT-3-IF_ERROR_VLANS_REMOVED', 'exact', '', '',
+ 'VLAN_SUSPENDED', 'Interface\\s+([^\\s,(]+)', 100,
+ 'VLANs 1,100,...,1130 on Interface port-channel4000 are removed from suspended state.。恢复日志并入同码：同指纹只累加counter，不新开VLAN_SUSPEND_CLEAR避免把stateless改成raise'),
 -- 正文不带可抽取对象（设备自己就是对象），object_regex留空
 ('h3c', 'DEV/5/SYSTEM_REBOOT', 'exact', '', '',
  'DEVICE_REBOOT', '', 100,
  '%%10DEV/5/SYSTEM_REBOOT: -DevIP=172.31.1.40; System is rebooting now.'),
+-- H3C 重启**完成**后的开机留痕，并入 DEVICE_REBOOT。和上面
+-- DEV/5/SYSTEM_REBOOT 是一次重启的两端：那条是"收到指令，开始重启"
+-- （重启前最后一条日志），这条是"起来了"（重启后第一条）。
+-- 两条都不抽对象 -> 同指纹 -> 一次重启一行告警、counter=2。
+--
+-- 单独看这条的价值在于覆盖"没打 SYSTEM_REBOOT 就重启了"的情况：
+-- 掉电/看门狗复位/硬件故障重启都不会有预告日志，只有这条开机留痕，
+-- 而那恰恰是比计划内重启更要紧的场景。
+--
+-- 和已拉黑的 SYSLOG/6/SYSLOG_RESTART 的区别：那条只是 syslog 进程
+-- 自己重启（设备没动），这条是整机重启
+('h3c', 'IC/6/SYS_RESTART', 'exact', '', '',
+ 'DEVICE_REBOOT', '', 100,
+ '%%10IC/6/SYS_RESTART: System restarted -- H3C Comware Software.。重启完成的开机留痕，和DEV/5/SYSTEM_REBOOT同指纹收敛；掉电/看门狗复位只有这条'),
+-- 内核 soft lockup。KERN-0 是最高严重度档，和已拉黑的 KERN-2 / KERN-3
+-- （那两档现网只见到风扇自动调速）是同一个大杂烩 mnemonic 的不同严重度，
+-- 严重度数字不同就是不同 mnemonic，dict 查不到彼此，所以这档可以单独
+-- 配规则而不受那两条黑名单影响。
+--
+-- 整个 KERN-0-SYSTEM_MSG 归 KERNEL_FAULT，不配 body_match。
+-- KERN-0 是内核最高严重度档，现网出现的全是内核级故障（soft lockup、
+-- Kernel panic - not syncing: softlockup、END: PANIC REPORT GENERATED），
+-- 一次 panic 会连着打好几条，都该归同一个码。做了 body_match 反而要把
+-- 每种拼法都列一遍（'soft lockup' 匹配不到连写的 'softlockup'，一漏就是
+-- 规则哑火、日志照旧落缺口清单）。
+-- 对比 KERN-2 / KERN-3：那两档已拉黑（现网只见风扇自动调速），严重度
+-- 数字不同就是不同 mnemonic，dict 查不到彼此，互不影响。
+--
+-- object_regex 留空不抽 CPU 号：一次 lockup 常连带几个核一起报，
+-- 抽 CPU#N 会把一次故障拆成几条告警。stateless + window 3600，同一台
+-- 设备的一次内核故障收敛成一行，靠窗口静默自动恢复
+('cisco_nx', 'KERN-0-SYSTEM_MSG', 'exact', '', '',
+ 'KERNEL_FAULT', '', 100,
+ 'KERN-0 内核级故障：soft lockup / Kernel panic - not syncing / PANIC REPORT GENERATED。整档归一个码，不按正文区分'),
 -- 华为丢包阈值。ABNL(超阈值)/NL(恢复到阈值内)两条mnemonic分别对应，
 -- 都归同一个stateless事件码，不配raise/clear对（见syslog_event注释）
 ('huawei', 'IFPDT/4/PKT_OUTDISCARD_ABNL', 'exact', '', '',
@@ -1488,6 +1646,24 @@ VALUES
 ('h3c', 'M-LAG/6/MLAG_KEEPALIVELINK_UP', 'exact', '', '',
  'MLAG_KEEPALIVE_UP', '', 100,
  'Keepalive link came up.，按MLAG_KEEPALIVE_DOWN的指纹回关'),
+-- cisco_nx 的 vPC peer-keepalive 收不到对端心跳。并入 MLAG_KEEPALIVE_DOWN：
+-- vPC 和 H3C 的 M-LAG 是同一种双活技术的两家叫法，故障语义和后果完全
+-- 一样（业务还靠 peer-link 转，但失去双主保护，peer-link 再断就裂脑），
+-- 现成的 P2 定级直接套用。
+--
+-- object_regex 留空，不抽 domain 号：和 H3C 那条一样，keepalive 是每台
+-- 设备一条，一台设备一条告警就够。抽 "domain 503" 不会出错但没意义 ——
+-- 一台设备只有一个 vPC domain。
+--
+-- !! 恢复侧（cisco 的 PEER_KEEP_ALIVE_RECV_SUCCESS 之类）现网还没样本，
+--    所以这条开出来的告警目前只能靠人工确认关掉。和 H3C 那边
+--    MLAG_KEEPALIVELINK_DOWN 是"故障侧靠猜"刚好相反：这边故障侧有实样、
+--    恢复侧没有。下次缺口清单里出现 VPC-2-PEER_KEEP_ALIVE_RECV 开头的
+--    另一个 mnemonic，按实际名字补一条 MLAG_KEEPALIVE_UP（对象同样留空，
+--    自然同指纹）
+('cisco_nx', 'VPC-2-PEER_KEEP_ALIVE_RECV_FAIL', 'exact', '', '',
+ 'MLAG_KEEPALIVE_DOWN', '', 100,
+ 'In domain 503, VPC peer keep-alive receive has failed。vPC=思科侧的M-LAG，故障语义和后果一致，并入同码套用P2'),
 -- SIC 模块温度控制电路异常。老系统归在同一条规则里，照搬
 ('h3c', 'HSC/4/SICTMPEXC', 'exact', '', '',
  'TEMP_ALARM', '', 100, 'SIC模块温度控制电路异常'),
@@ -1934,9 +2110,10 @@ VALUES
  '收向流控变化，端口up的伴生日志'),
 ('ETHPORT-5-IF_TX_FLOW_CONTROL', 'mnemonic', '', 0, 1,
  '发向流控变化，端口up的伴生日志'),
--- Nexus 缓存池水线。只能用 scope=message —— mnemonic 剥出来是空串：
--- strip_mnemonic 的 FAC 段正则是 [A-Za-z][A-Za-z0-9_]*，不收中划线，
--- "TAHUSD-SLOT1" 中间那个中划线过不去（和 FWM-ETH 同一个坑）。
+-- Nexus 缓存池水线。这里用 scope=message，不用 scope=mnemonic：
+-- mnemonic 能剥出来，但 FAC 段带槽位号和严重度（TAHUSD-SLOT1-4-...），
+-- 每个槽位/严重度串都不同，逐条枚举不现实。按全文拦一条就够，
+-- 也只有这一种日志会带这个子串。
 --
 -- pattern 选 BUFFER_THRESHOLD_EXCEEDED 而不是 TAHUSD 或 "Pool-group buffer"：
 -- 四个候选子串在现网 2591 条样本里都精确命中同一批 160 条、无误伤，
@@ -2290,7 +2467,48 @@ VALUES
 -- vPC 故障(peer-link down / peer-keepalive 超时 / vPC 口 suspend)是另外的
 -- mnemonic，拦这条不影响发现——但那几个 mnemonic 目前一条规则都没配
 ('VPC-2-L3_VPC_UNEQUAL_WEIGHT', 'mnemonic', '', 0, 1,
- 'vPC启用layer3 peer-router的固定提示，非检测到配置不一致，无可变字段，用户已确认按噪声拉黑');
+ 'vPC启用layer3 peer-router的固定提示，非检测到配置不一致，无可变字段，用户已确认按噪声拉黑'),
+-- ===== 2026-11-30 本批新增 4 条 =====
+-- 电源冗余模式"恢复到配置模式"。PLATFORM-2-PS_RED_MODE_CHG 和
+-- PLATFORM-4-PFM_PS_RED_MODE_CHG（模式变化侧）早已拉黑，这条是它们的
+-- 恢复侧，同族一起拦。电源本身的故障/恢复走 PSU_FAIL / PSU_OK
+-- （PS_FAIL / PS_ABSENT / PS_DETECT / PS_CAPACITY_CHANGE / PFMA / NOHMS
+-- 六条都归在那一对上），冗余模式这个播报不带独立信息
+('PLATFORM-2-PS_RED_MODE_RESTORED', 'mnemonic', '', 0, 1,
+ '电源冗余模式恢复到配置模式，PLATFORM-2-PS_RED_MODE_CHG/PFM_PS_RED_MODE_CHG的恢复侧，同族一起拦。真电源故障走PSU_FAIL'),
+-- H3C 聚合成员口因物理层 down 变 inactive。拉黑的理由是**对象抽不齐**，
+-- 不是没有信息量：
+--   这条正文写接口缩写名     'Member port XGE1/0/49 of aggregation group BAGG1000'
+--   同毫秒的 IFNET/3/PHY_UPDOWN 写全名 'interface Ten-GigabitEthernet1/0/49 changed to down'
+-- （已在 172.25.1.112 的 logbuffer 里核实两条同时打）
+-- 归 IF_DOWN 就会抽出 'XGE1/0/49' 和 'Ten-GigabitEthernet1/0/49' 两个
+-- 对象字符串 = 两个指纹 = 一次链路抖动在看板上出两行告警，而且它的恢复
+-- 侧 LAGG/6/LAGG_ACTIVE 只能关掉自己那行，IFNET 开的那行还得另外关。
+--
+-- 对比华为：LACP/3/LAG_DOWN_REASON_EVENT 和 TRUNK/5/MEMBER_DOWN 的
+-- PortName 用的是接口全名，和 PHY_UPDOWN 抽出来一字不差，所以那两条
+-- 并进了 IF_DOWN（见 syslog_rule 里那两行）。差别就在厂商写不写缩写。
+--
+-- 拦掉不丢发现能力：同一次故障的 IFNET/3/PHY_UPDOWN + IFNET/5/LINK_UPDOWN
+-- 都已配规则归 IF_DOWN，成员口掉线照样告警、照样能回关。
+-- 要把这条救回来，得先给 object_regex 加一层缩写名归一化（XGE ->
+-- Ten-GigabitEthernet），那是 L3/L4 的改造，不是配一行规则的事
+('LAGG/6/LAGG_INACTIVE_PHYSTATE', 'mnemonic', '', 0, 1,
+ 'H3C聚合成员口因物理down变inactive。正文写接口缩写名(XGE1/0/49)，与同时刻IFNET/3/PHY_UPDOWN的全名(Ten-GigabitEthernet1/0/49)不同指纹，归IF_DOWN会一次抖动出两行告警。IFNET那两条已覆盖该故障'),
+-- NTP leap 秒状态变化的第四种写法。已拉黑的同族三条：
+-- NTP/5/NTP_LEAP_CHANGE、NTP/4/NTP_LEAP_CHANGE、NTP/4/LEAP_CHANGE。
+-- 这条是 H3C 的 NTP_CHANGE_LEAP（动词位置不同，构词法又一种），
+-- 语义完全一样 —— leap indicator 从 3（时钟未同步）变 0（同步正常）
+-- 恰恰是对时成功的标志，不是故障
+('NTP/5/NTP_CHANGE_LEAP', 'mnemonic', '', 0, 1,
+ 'NTP leap秒状态变化，H3C的第四种构词写法，和已拉黑的NTP_LEAP_CHANGE/LEAP_CHANGE同族。样例3->0是对时成功的标志'),
+-- Eth-Trunk 带宽变化（20G -> 10G）。是聚合口成员减少的伴生播报：
+-- 一个 10G 成员掉了，聚合带宽自然减半，真故障已经由 IF_DOWN 报出来
+-- （LACP/3/LAG_DOWN_REASON_EVENT 和 TRUNK/5/MEMBER_DOWN 本批刚归进去）。
+-- cisco 同族的 ETHPORT-5-IF_BANDWIDTH_CHANGE 已拉黑，一致处理。
+-- 代价：丢掉"聚合口当前带宽"这条线索，但 ports 表能查到成员口状态
+('IFNET/6/IF_INFO_CHANGE', 'mnemonic', '', 0, 1,
+ '华为Eth-Trunk带宽变化(20G->10G)，成员口掉线的伴生播报，真故障已由IF_DOWN覆盖。同族ETHPORT-5-IF_BANDWIDTH_CHANGE已拉黑');
 
 -- ============================================================
 -- 种子数据：L8 静默规则模板（三条，全部 enabled=0）
@@ -2447,9 +2665,12 @@ SELECT '^10[.]19[.]19[.]', '', '', '', '', 0,
 -- IF_RX_FLOW_CONTROL / IF_TX_FLOW_CONTROL 四条确实还被黑名单挡着，但
 -- 新加的 ETHPORT-5-IF_HARDWARE 兜底行（插模块方向）没被拦，会落到这个码上
 --   BUFFER_THRESHOLD  被 scope=message 的 BUFFER_THRESHOLD_EXCEEDED 拦下。
---                     它那条 syslog_rule 是 fuzzy（mnemonic 为空），
---                     所以下面那条按 pattern 关联的自查 SQL 查不到它，
---                     要单独看：
+--                     它那条 syslog_rule 是批量规则（mnemonic=''，pattern
+--                     对剥出的 mnemonic 串做子串匹配，2026-11-30 _pick
+--                     加了这层兜底），所以规则行的 mnemonic 为空，下面那条
+--                     按 mnemonic 关联的自查 SQL 查不到它，要单独看：
+--                     SELECT * FROM syslog_rule
+--                      WHERE event_code='BUFFER_THRESHOLD';
 --                     SELECT * FROM syslog_black_list
 --                      WHERE scope='message'
 --                        AND pattern='BUFFER_THRESHOLD_EXCEEDED';
@@ -2483,28 +2704,31 @@ SELECT '^10[.]19[.]19[.]', '', '', '', '', 0,
 --                       'syslog_severity_rule','syslog_mute_rule',
 --                       'syslog_alarm_state','alarm_list','alarm_log');
 --
--- 种子数据应为（2026-11-19 核对，之前这段写的 20/49/31/24 早已过期）：
---   syslog_black_list   203
---   syslog_rule         109
---   syslog_event         42  （含 3 个兜底码；IF_FLAP / LAG_DOWN / LAG_UP /
+-- 种子数据应为（2026-11-30 重新扫本文件核对，不是在旧数上做加减）：
+--   syslog_black_list   207  （11-19 的 203 + 本批 4：PS_RED_MODE_RESTORED /
+--                              LAGG_INACTIVE_PHYSTATE / NTP_CHANGE_LEAP /
+--                              IFNET/6/IF_INFO_CHANGE）
+--   syslog_rule         121  （11-19 的 109 + 本批 12）
+--   syslog_event         44  （含 3 个兜底码；IF_FLAP / LAG_DOWN / LAG_UP /
 --                              LAG_MEMBER_CHG / BFD_SESSION_CHG 已删除，
 --                              BFD_DOWN / BFD_UP / SFP_WARN /
 --                              SFP_WARN_CLEAR / MLAG_KEEPALIVE_DOWN /
---                              MLAG_KEEPALIVE_UP 新增）
---   syslog_severity_rule  31  （其中 1 条 enabled=0 停用示例：BGP_UP）
+--                              MLAG_KEEPALIVE_UP / SFP_UNQUALIFIED /
+--                              KERNEL_FAULT 新增）
+--   syslog_severity_rule  33  （其中 1 条 enabled=0 停用示例：BGP_UP）
 --   syslog_mute_rule      3  （全部 enabled=0，不静默任何告警）
 --   其余三张表是数据表，重建后为空
 --
--- SELECT count(*) FROM syslog_black_list;      -- 203
--- SELECT count(*) FROM syslog_rule;            -- 109
--- SELECT count(*) FROM syslog_event;           -- 42
--- SELECT count(*) FROM syslog_severity_rule;   -- 31
+-- SELECT count(*) FROM syslog_black_list;      -- 207
+-- SELECT count(*) FROM syslog_rule;            -- 121
+-- SELECT count(*) FROM syslog_event;           -- 44
+-- SELECT count(*) FROM syslog_severity_rule;   -- 33
 -- SELECT count(*) FROM syslog_mute_rule;       -- 3
 --
--- 黑名单里 195 条是 scope=mnemonic、8 条是 scope=message。
+-- 黑名单里 199 条是 scope=mnemonic、8 条是 scope=message。
 -- 其中一部分 mnemonic 对应的 syslog_rule 仍在表里但永不命中
 -- （见上面"死码清单"）。这不是配置错误，是故意留的开关
--- SELECT count(*) FROM syslog_black_list WHERE enabled=1;   -- 203
+-- SELECT count(*) FROM syslog_black_list WHERE enabled=1;   -- 207
 --
 -- scope=message 这 8 条每条日志都要线性扫，实测 3 条约 0.1us、
 -- 剥一次 mnemonic 是 0.41us，所以现在这个量级可以忽略。
