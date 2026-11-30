@@ -69,10 +69,25 @@ grep -rn "候选mnemonic" sql/log_config.txt sql/log_ignore.txt
 - FAC 段带中划线（`FWM-ETH`、`TAHUSD-SLOT1`）在不同正则分支下表现不同。
 - 斜杠最后一段碰空格会截断（`DEV/1/FAN STATE CHANGES TO FAILURE` 实际剥出
   `DEV/1/FAN`，要靠 `body_match` 消歧）。
-- 时间戳认不出就 `readable=False` → PARSE_FAIL，进不到 L2/L3，配了也没用。
+- 时间戳认不出**且** mnemonic 也剥不出，才是 `readable=False` → PARSE_FAIL，
+  进不到 L2/L3，配了也没用。
 
-把 `MNEMONIC_REGS`/`TS_REGS` 复制到一次性脚本跑真实样本，不要用 Read 读完
-代码口头推理。**注意用户贴的往往是 `display logbuffer` 回显，不是管线收到
+拿真实样本跑一次性脚本，不要用 Read 读完代码口头推理。**正则从源文件里截，
+不要凭记忆手抄**（手抄的 `TS_REGS` 和真实的对不上过）。截常量和两个纯函数
+只依赖 `re`，不碰数据库：
+
+```python
+import re
+src = open("pipeline/l1_prepare.py", encoding="utf-8").read()
+ns = {"re": re}
+exec(src[src.index("MNEMONIC_REGS = ("):src.index("def prepare(")], ns)
+h, body, readable = ns["split_envelope"](msg)
+mn = ns["strip_mnemonic"](body)
+print(mn, readable or bool(mn))   # prepare() 里 mnemonic 非空会兜回 readable
+```
+
+时间戳认不出不一定是 PARSE_FAIL：剥得出 mnemonic 就会被兜回 readable
+（IOS 带序号的 `65496: Nov 25 ...: %CRYPTO-...` 就是这样）。**注意用户贴的往往是 `display logbuffer` 回显，不是管线收到
 的线上格式** —— 回显有前导 `%`、没有 `%%NN` 版本号、没有 `-DevIP=`，拿回显
 验会得出"剥不出来"的错误结论，要按线上格式验。
 

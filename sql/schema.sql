@@ -2012,7 +2012,7 @@ VALUES
  'Smart Licensing用量上报未收到确认(ACK)，和LICMGR-3-LOG_SMART_LIC_COMM_FAILED同一条license合规链路'),
 ('LICMGR-2-LOG_LIC_USAGE_NO_ACK', 'mnemonic', '', 0, 1,
  'Smart Licensing用量上报未收到确认(ACK)，严重度2的写法，和LICMGR-6-LOG_SMART_LIC_USAGE_NO_ACK同族'),
--- NTP 批量屏蔽（14条，h3c+huawei两家）：
+-- NTP 批量屏蔽（17条，h3c+huawei两家）：
 -- stratum层级变化/leap秒变化/选源，是对时过程的正常状态播报，和已有
 -- SYSMIB/4/CLKCHANGE(CLOCK_CHG)同族。
 -- 同步丢失/失败(SOURCE_LOST/hwNtpSynchronizationFailure_active/
@@ -2045,6 +2045,11 @@ VALUES
  '系统选中的NTP源变化，正常选源播报'),
 ('NTP/4/PEER_SELE', 'mnemonic', '', 0, 1,
  '系统选中的NTP源变化，华为另一种写法(不带NTP_前缀)，和NTP_PEER_SELE同族'),
+-- 和 PEER_SELE 同族的 H3C 写法，选源播报。现网样例的 from/to 是同一个
+-- 地址(10.1.1.9 -> 10.1.1.9)，连源都没真换，纯粹是重新选源的留痕。
+-- 老系统 log_ignore.txt 第483行判断一致
+('NTP/5/NTP_SOURCE_CHANGE', 'mnemonic', '', 0, 1,
+ 'NTP源变化播报，H3C写法，和NTP/4/NTP_PEER_SELE同族，现网样例前后是同一个地址'),
 ('NTP/2/NTP_SYNCHRONIZE_STATUS', 'mnemonic', '', 0, 1,
  'NTP同步状态变化(含变为unsynchronized)，本质是时钟源丢失风险，用户已确认不开告警按噪声拉黑'),
 ('NTP/3/hwNtpSynchronizationFailure_active', 'mnemonic', '', 0, 1,
@@ -2195,6 +2200,11 @@ VALUES
  'IKE消息无对应SA，用户确认不处理'),
 ('CRYPTO-4-IKMP_BAD_MESSAGE', 'mnemonic', '', 0, 1,
  'IKE消息格式校验失败/畸形，和CRYPTO-4-RECVD_PKT_INV_SPI/IKMP_NO_SA同族IPSEC异常，用户确认不处理'),
+-- 样例对端 107.150.117.121 是公网地址，Aggressive mode 协商失败多半是
+-- 外部扫描/探测打到 IKE 端口，不是自家隧道。报文开头是 IOS 的序号
+-- "65496: "，时间戳正则锚在行首认不出，但 mnemonic 能剥，L2 照样拦得住
+('CRYPTO-6-IKMP_MODE_FAILURE', 'mnemonic', '', 0, 1,
+ 'IKE Aggressive mode协商失败，对端为公网地址，外部扫描探测，同族IPSEC异常，用户确认忽略'),
 -- SSH密码认证失败(pam_aaa)，安全审计信号，用户确认按噪声拉黑（和
 -- 之前"故意不拦的12条"性质一样，但这次按用户明确指示拉黑）
 ('AUTHPRIV-3-SYSTEM_MSG', 'mnemonic', '', 0, 1,
@@ -2474,7 +2484,7 @@ SELECT '^10[.]19[.]19[.]', '', '', '', '', 0,
 --                       'syslog_alarm_state','alarm_list','alarm_log');
 --
 -- 种子数据应为（2026-11-19 核对，之前这段写的 20/49/31/24 早已过期）：
---   syslog_black_list   201
+--   syslog_black_list   203
 --   syslog_rule         109
 --   syslog_event         42  （含 3 个兜底码；IF_FLAP / LAG_DOWN / LAG_UP /
 --                              LAG_MEMBER_CHG / BFD_SESSION_CHG 已删除，
@@ -2485,16 +2495,16 @@ SELECT '^10[.]19[.]19[.]', '', '', '', '', 0,
 --   syslog_mute_rule      3  （全部 enabled=0，不静默任何告警）
 --   其余三张表是数据表，重建后为空
 --
--- SELECT count(*) FROM syslog_black_list;      -- 201
+-- SELECT count(*) FROM syslog_black_list;      -- 203
 -- SELECT count(*) FROM syslog_rule;            -- 109
 -- SELECT count(*) FROM syslog_event;           -- 42
 -- SELECT count(*) FROM syslog_severity_rule;   -- 31
 -- SELECT count(*) FROM syslog_mute_rule;       -- 3
 --
--- 黑名单里 193 条是 scope=mnemonic、8 条是 scope=message。
+-- 黑名单里 195 条是 scope=mnemonic、8 条是 scope=message。
 -- 其中一部分 mnemonic 对应的 syslog_rule 仍在表里但永不命中
 -- （见上面"死码清单"）。这不是配置错误，是故意留的开关
--- SELECT count(*) FROM syslog_black_list WHERE enabled=1;   -- 201
+-- SELECT count(*) FROM syslog_black_list WHERE enabled=1;   -- 203
 --
 -- scope=message 这 8 条每条日志都要线性扫，实测 3 条约 0.1us、
 -- 剥一次 mnemonic 是 0.41us，所以现在这个量级可以忽略。

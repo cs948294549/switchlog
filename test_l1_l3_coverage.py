@@ -29,10 +29,9 @@ from db import get_rule_db, get_device_db
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LOG_FILES = [
     os.path.join(HERE, "logs", "raw_packets.log"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-23"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-22"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-21"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-19"),
+    os.path.join(HERE, "logs", "raw_packets.log.2026-11-29"),
+    os.path.join(HERE, "logs", "raw_packets.log.2026-11-28"),
+    os.path.join(HERE, "logs", "raw_packets.log.2026-11-27"),
 ]
 
 # L1 产出字段契约（pipeline/__init__.py）
