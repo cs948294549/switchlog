@@ -559,6 +559,14 @@ VALUES
  'BGP邻居down。BFD会话down本次改动已拆出独立的BFD_DOWN，不再并到这个码'),
 ('BGP_UP',         'clear',     'peer',      21600, 1, '',
  'BGP邻居up'),
+-- BGP MD5 口令下发失败。stateless：没有"下发成功"的恢复日志，配好了不会
+-- 再打一条来确认。window 21600 跟 BGP_DOWN/UP 一致，同一邻居反复刷算
+-- counter 不重复开行。
+-- object_type='peer' 抽 peer IP，与 BGP_DOWN/UP 同一种对象。
+-- 不并入 BGP_DOWN：这不是邻居 down，是设备拒绝应用认证配置；真掉了会有
+-- ADJCHANGE 另打一条，混在一起会把"配置错"报成"链路断"
+('BGP_MD5_SET_FAILED', 'stateless', 'peer',  21600, 1, '',
+ 'BGP邻居MD5口令下发失败。配置问题，到该peer的会话带不了认证，可能一直起不来'),
 ('OSPF_DOWN',      'raise',     'peer',      21600, 1, 'OSPF_UP',
  'OSPF邻居down'),
 ('OSPF_UP',        'clear',     'peer',      21600, 1, '',
@@ -590,7 +598,7 @@ VALUES
 ('CONFIG_CHG',     'stateless', 'none',      600, 1, '',
  '配置变更'),
 ('LOGIN_FAIL',     'stateless', 'none',      600, 1, '',
- '登录失败，暴力破解类'),
+ '登录失败，暴力破解类。2026-12-01起无任何规则指向它（用户要求不看，两条规则已删），这行留着是为了以后重新接时不用再定一遍state/object_type/window'),
 -- 噪声码：给它们事件码是为了不混进 UNKNOWN_MNEMONIC 的规则缺口清单，
 -- 真正的拦截在 syslog_suppress_rule 配 drop，不靠这里 enabled=0 关
 --
@@ -740,7 +748,19 @@ VALUES
 -- window 3600：一次 panic 会连着打好几条（BUG: soft lockup / Kernel panic /
 -- END: PANIC REPORT GENERATED），给长避免同一次故障拆成多段
 ('KERNEL_FAULT',     'stateless', 'none',      3600, 1, '',
- '内核级故障：soft lockup(某CPU核被卡住不放)或kernel panic/hung tasks。控制面卡死，期间协议报文可能超时');
+ '内核级故障：soft lockup(某CPU核被卡住不放)或kernel panic/hung tasks。控制面卡死，期间协议报文可能超时'),
+-- 源MAC和本地VRRP/HSRP虚拟IP冲突。object_type=none、object_regex留空：
+-- 按用户要求不拆VLAN/port-channel，一台设备一次冲突算一条，不按接口拆
+-- 成多条（一次冲突可能牵连多个port-channel成员口分别触发）。
+-- stateless：没有对应的恢复日志
+('ARP_VADDR_CONFLICT', 'stateless', 'none',    600,  1, '',
+ '源MAC地址和本地VRRP/HSRP虚拟IP冲突，真实检测结果而非周期性提示'),
+-- 华为CPU保护策略生效丢包，正文带Queue0~3各自的DropNumber，是具体
+-- 检测结果。和PKT_DISCARD（接口转发丢包）不是同一层面，不并入：
+-- 那个是转发面输出丢包，这个是控制面CPU队列丢包，两者可能同时发生
+-- 但原因不同。object_type=none：正文没有接口信息，只有槛位SlotId
+('CPU_QUEUE_DROP',    'stateless', 'none',      600,  1, '',
+ '华为CPU保护策略生效丢包，正文含逐队列DropNumber。P3+ignore，留痕排障用');
 
 -- ============================================================
 -- 种子数据：事件定级
@@ -772,6 +792,10 @@ VALUES
 -- LAG_DOWN 的定级规则已删除（本次改动），聚合口全断并入IF_DOWN后跟
 -- 上面那套 IF_DOWN 的阶梯走。原来这里是"不分角色都是P1"
 ('BGP_DOWN', '', '',           1, '',       100, 'BGP邻居down'),
+-- BGP_MD5_SET_FAILED 给 P2：这条路径上 ADJCHANGE 可能根本不发（邻居从来
+-- 没起来过，不存在 Up->Down 的跃变），没有 BGP_DOWN 兜底。但它本身不是
+-- 链路中断，所以不跟 BGP_DOWN 一样给 P1
+('BGP_MD5_SET_FAILED', '', '', 2, '',       100, 'BGP MD5口令下发失败的默认级别。会话因此起不来时没有ADJCHANGE兜底，给P2'),
 ('OSPF_DOWN','', '',           1, '',       100, 'OSPF邻居down'),
 -- BFD_DOWN 给 P2 不给 P1：BFD 探测不通的后果通常由 BGP_DOWN（P1）顶在
 -- 前面报出来，这里再给 P1 等于同一次链路故障出两条 P1。但也不降到全局
@@ -889,6 +913,10 @@ VALUES
 -- 反复出现就该报修或升级版本
 ('KERNEL_FAULT',      '', '', 2, '',       100,
  '内核soft lockup / kernel panic hung tasks。给P2：控制面卡死但硬件转发不受影响，反复出现需报修/升版本'),
+-- CPU保护策略生效丢包，正文没有数值越限判断依据（没有阈值/利用率可比对），
+-- 只是策略生效留痕，配ignore，留痕用于后续排障时回查CPU是否被打满过
+('CPU_QUEUE_DROP',     '', '', 3, 'ignore', 100,
+ '华为CPU保护丢包。设备自身保护机制生效的记录，非业务故障信号，留痕用于回溯'),
 -- 全局兜底。唯一允许匹配全网所有事件的规则，删了会打 error
 ('*',        '', '',           3, '',       999,
  '全局兜底。没写专门规则的事件码都是P3，加载时查不到这行会打error');
@@ -1147,6 +1175,18 @@ VALUES
 ('*', 'BGP-5-ADJCHANGE', 'exact', '', 'Up',
  'BGP_UP', 'neighbor\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
  'neighbor 172.28.2.133 Up'),
+-- 设备拒绝给邻居下发 MD5 口令（cisco_nx，现网8条刷在同一个peer上）。
+-- 正文：Cannot set MD5 password for peer 172.28.1.162
+-- object 抽 peer IP，和 BGP_DOWN/UP 用同一个表达式，同一场故障里能对齐。
+-- 本行没有恢复写法，且 event 是 stateless —— 配成 raise 会永远关不掉
+('cisco_nx', 'BGP-3-MD5PASS', 'exact', '', '',
+ 'BGP_MD5_SET_FAILED', 'peer\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
+ 'Cannot set MD5 password for peer 172.28.1.162'),
+-- 源MAC和本地VRRP/HSRP虚拟IP冲突。object_regex留空：按用户要求不拆
+-- VLAN/port-channel，一台设备一次冲突算一条
+('cisco_nx', 'ARP-3-DUP_VADDR_SRC_IP', 'exact', '', '',
+ 'ARP_VADDR_CONFLICT', '', 100,
+ 'Source address of packet received from 0000.0c9f.f5df on Vlan1503(port-channel4000) is duplicate of local virtual ip, 10.37.32.1'),
 -- ===== BFD 本次改动：五条 mnemonic 拆成"状态对 + 拉黑"两部分 =====
 --
 -- 改之前：
@@ -1195,16 +1235,15 @@ VALUES
  'IF_ATTR_CHG', 'Interface\\s+([^\\s,(]+)', 100,
  '发向流控变化，伴生日志'),
 -- FortiGate：mnemonic 取 logid
-('fortinet', '0100032003', 'exact', '', '',
- 'LOGIN_FAIL', '', 100,
- 'Administrator admin login failed from ssh'),
+-- 原来这里还有一条 ('fortinet','0100032003') -> LOGIN_FAIL，2026-12-01 已删除：
+-- 用户要求不看登录失败，logid 进了 syslog_black_list，规则成了死码，直接删掉
+-- 不留"开关"。要恢复识别得重新加规则，正文样例见黑名单那条的 descr
 ('fortinet', '0101037129', 'exact', '', '',
  'BGP_DOWN', 'remote_ip=(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
  'IPSec 隧道 down 当邻居 down 处理'),
 -- mnemonic 留空：只对剥不出 mnemonic 的报文生效，走模糊匹配
-('*', '', 'contains', 'authentication failure', '',
- 'LOGIN_FAIL', '', 300,
- 'sshd[1234]: authentication failure for admin，无mnemonic'),
+-- 原来这里还有一条 contains 'authentication failure' -> LOGIN_FAIL，
+-- 2026-12-01 已删除，同上（该短语已进 syslog_black_list 的 scope=message）
 ('*', '', 'regex', '[Cc]onfigured from (console|vty)', '',
  'CONFIG_CHG', '', 300,
  'Configured from vty by admin，无mnemonic'),
@@ -1366,6 +1405,51 @@ VALUES
 ('cisco_nx', 'NOHMS-2-NOHMS_DIAG_ERR_PS_RECOVERED', 'exact', '', '',
  'PSU_OK', '[Pp]ower supply\\s+(\\d+)', 100,
  '%NOHMS-2-NOHMS_DIAG_ERR_PS_RECOVERED: Recovered: System minor alarm on power supply 2: failed or not powered up'),
+-- PLATFORM 的恢复侧。这两条原先在 L2 黑名单里（按 csw1_corp_cq_m19 的
+-- 开机自检留痕整族拉黑），但 cisco_nx 上它们同样是电源拔插恢复时的正常
+-- 播报：oob_mdu64_prod_dc07_m01 2026-12-02 22:47 掉电、23:02 恢复，恢复
+-- 批次只有 PS_FOUND/PS_OK/PS_STATUS/PS_FANOK/CAPACITY_CHANGE，没有
+-- NOHMS_PS_RECOVERED。拉黑导致 PSU_FAIL 只能等 NOHMS 来关，这类设备
+-- 告警开出去关不掉。从黑名单移出，按电源编号抽对象，和故障侧同指纹。
+('cisco_nx', 'PLATFORM-2-PS_OK', 'exact', '', '',
+ 'PSU_OK', '[Pp]ower supply\\s+(\\d+)', 100,
+ 'Power supply 2 ok (Serial number DCA201640MD)，按PSU_FAIL同指纹回关'),
+-- 恢复批次里的伴随播报，正文是 'Fan in Power supply 2 ok'，同一个正则
+-- 抽出电源编号 2，和 PS_OK 落同一指纹
+('cisco_nx', 'PLATFORM-2-PS_FANOK', 'exact', '', '',
+ 'PSU_OK', '[Pp]ower supply\\s+(\\d+)', 100,
+ 'Fan in Power supply 2 ok，电源恢复时的伴随播报，按PSU_FAIL同指纹回关'),
+-- 硬件状态播报（FAN/PS/MODULE/SUP）。这一族原先按 csw1_corp_cq_m19 的
+-- 开机自检留痕整族拉黑，但 PS_STATUS 带真实状态（PS_OK/PS_SHUT，
+-- 10.39.240.117 在 11-28 一天内多次翻转），FAN/MOD/SUP 同理是模块级状态。
+-- 事件码统一走 PSU_FAIL/PSU_OK（语义就是电源/风扇/板卡故障）：
+--   PS/FAN 抽编号，和故障侧同指纹；板卡/主控抽不出稳定对象，按整机
+--   （object='-'）记录。
+-- 同一 mnemonic 两条规则：OK 侧 priority 100 先判，非 OK 的兜底走故障侧
+('cisco_nx', 'PLATFORM-5-PS_STATUS', 'exact', '', 'PS_OK',
+ 'PSU_OK', '[Pp]owerSupply\\s+(\\d+)', 100,
+ 'PowerSupply 2 current-status is PS_OK，电源恢复侧'),
+('cisco_nx', 'PLATFORM-5-PS_STATUS', 'exact', '', '',
+ 'PSU_FAIL', '[Pp]owerSupply\\s+(\\d+)', 200,
+ 'PowerSupply 2 current-status is PS_SHUT（现网唯一非OK样例），电源异常侧'),
+('cisco_nx', 'PLATFORM-5-FAN_STATUS', 'exact', '', 'FAN_OK',
+ 'PSU_OK', 'Fan module\\s+(\\d+)', 100,
+ 'Fan module 4 (Serial number ) Fan4(sys_fan4) current-status is FAN_OK，风扇恢复侧'),
+('cisco_nx', 'PLATFORM-5-FAN_STATUS', 'exact', '', '',
+ 'PSU_FAIL', 'Fan module\\s+(\\d+)', 200,
+ '风扇非 FAN_OK 的状态播报按故障处理（现网只有 FAN_OK 样例）'),
+('cisco_nx', 'PLATFORM-2-FANMOD_FAN_OK', 'exact', '', '',
+ 'PSU_OK', 'Fan module\\s+(\\d+)', 100,
+ 'Fan module 4 (Fan4(sys_fan4) fan) ok，风扇恢复侧'),
+('cisco_nx', 'PLATFORM-5-MOD_STATUS', 'exact', '', 'MOD_STATUS_ONLINE',
+ 'PSU_OK', '', 100,
+ 'SUP sub Module 1 current-status is MOD_STATUS_ONLINE/OK，板卡上线，整机级记录'),
+('cisco_nx', 'PLATFORM-5-MOD_STATUS', 'exact', '', '',
+ 'PSU_FAIL', '', 200,
+ '板卡非 ONLINE/OK 状态按整机问题记录（现网只有 ONLINE 样例）'),
+('cisco_nx', 'MODULE-5-ACTIVE_SUP_OK', 'exact', '', '',
+ 'PSU_OK', '', 100,
+ 'Supervisor 1 is active (Serial number: FDO25431XHN)，主控上线/切换，整机级记录'),
 -- 思科风扇低转速。单独事件码不并进 PSU_FAIL：没有恢复日志，
 -- 并进去会让 PSU_FAIL->PSU_OK 的配对关不掉它
 ('cisco_ios', 'ENVMON-4-ONE_FAN_LOW_RPM', 'exact', '', '',
@@ -1564,7 +1648,12 @@ VALUES
  'Interface output discard exceeded the log threshold. (Interface=GigabitEthernet0/0/32, Statistics=896, LogThreshold=300, LogInterval=...)'),
 ('huawei', 'IFPDT/4/PKT_OUTDISCARD_NL', 'exact', '', '',
  'PKT_DISCARD', 'Interface=([^,)]+)', 100,
- 'Interface output discard restored to the log threshold. (Interface=GigabitEthernet0/0/32, Statistics=896, LogThreshold=300, LogInterval=...)');
+ 'Interface output discard restored to the log threshold. (Interface=GigabitEthernet0/0/32, Statistics=896, LogThreshold=300, LogInterval=...)'),
+-- 华为CPU保护策略生效丢包，抽SlotId（正文没有接口信息）。和上面
+-- PKT_DISCARD（转发面）不是同一事件码，见syslog_event注释
+('huawei', 'SECE/6/QUEUE_DROP', 'exact', '', '',
+ 'CPU_QUEUE_DROP', 'SlotId=(\\d+)', 100,
+ 'Rate of packets to cpu exceeded the QUEUE limit. (SlotId=0, Queue0DropNumber=52, Queue1DropNumber=52, Queue2DropNumber=52, Queue3DropNumber=52,...)');
 
 -- ============================================================
 -- 种子数据：温度异常（三家厂商 15 条）
@@ -1711,7 +1800,7 @@ INSERT IGNORE INTO syslog_black_list
     (pattern, scope, ip, ignore_case, enabled, descr)
 VALUES
 ('SSHD-6-SESSION_CONNECTED', 'mnemonic', '', 0, 1,
- 'SSH 建连过程，登录成功与否看 LOGIN_FAIL'),
+ 'SSH 建连过程。登录失败类2026-12-01起整族拉黑，这条同性质'),
 ('VSHD-5-VSHD_SYSLOG_CONFIG_I', 'mnemonic', '', 0, 1,
  '配置变更的逐条回显，量大且无告警价值'),
 ('last message repeated', 'message', '', 1, 1,
@@ -1719,7 +1808,7 @@ VALUES
 ('Configuration update aborted', 'message', '', 0, 1,
  '配置回滚的调试输出，不带 mnemonic'),
 -- 只拦某台设备：进 (ip, mnemonic) 那张 dict，不参与全量流量
-('ETHPORT-5-IF_DOWN_CHANNEL_ADMIN_DOWN', 'mnemonic', '10.16.249.5', 0, 1,
+('ETHPORT-5-IF_DOWN_CHANNEL_ADMIN_DOWN', 'mnemonic', '1.1.1.1', 0, 1,
  '该设备成员口人工 shutdown 后持续刷，确认过无影响'),
 -- BFD 会话的三条过程记录。这里推翻了之前"移出黑名单、四条连起来能还原
 -- 一次邻居震荡的全过程"那个决定（用户已确认）：BFD 的告警价值已经由新拆出
@@ -1831,8 +1920,10 @@ VALUES
 -- 现网是 CM/5/ADMIN_USER_ACCESSRESULT（多了 ADMIN_）。
 -- 老系统全文"包含"两种都命中，我们按 mnemonic 全名查 dict 必须各配一条。
 --
--- 登录失败没有一起拦：CLI/5/LOGINFAILED 留着，暴力破解要能看见。
--- 它在 txt 第 452 行，但那是审计系统的判断，我们这边有 LOGIN_FAIL 事件码
+-- 登录失败没有一起拦：CLI/5/LOGINFAILED 留着没拉黑，但它现在也没有规则 ——
+-- 2026-12-01 用户要求不看登录失败，LOGIN_FAIL 的两条规则已删（详见文件
+-- 末尾"死码清单"那一节的说明）。这条 mnemonic 现在落 UNKNOWN_MNEMONIC，
+-- 不是"能看见"
 ('OPS/5/OPS_LOGIN', 'mnemonic', '', 0, 1,
  'RESTCONF/OPS连接建立，采集侧每次采集都打。txt第503行'),
 ('OPS/5/OPS_LOGOUT', 'mnemonic', '', 0, 1,
@@ -2005,8 +2096,12 @@ VALUES
 --   SSHS/6/SSHS_INVALID_USERNAME_PWD
 --   SSHS/6/SSHS_AUTH_EXCEED_RETRY_TIMES
 --   SSHS/5/SSHS_ACL_DENY
--- 它们现在落 UNKNOWN_MNEMONIC。要正式接的话往 LOGIN_FAIL 事件码上挂规则，
--- 别加到这里来
+-- 它们现在落 UNKNOWN_MNEMONIC。**2026-12-01 起这个口径已被推翻**：用户
+-- 明确要求不看登录失败 —— SSH 一族三条已拉黑，LOGIN_FAIL 的两条规则
+-- （fortinet logid、fuzzy 规则）已删除、对应 pattern 进了黑名单。上面这
+-- 12 条性质相同，按新口径也该拉黑，但它们本批没出现在缺口清单里，所以
+-- 暂不动，等再出现时一并处理 —— 不要按老注释把它们接到 LOGIN_FAIL 上，
+-- 那个事件码现在没有任何规则指向它
 --
 -- SHELL/4/SHELL_CMD_MATCHFAIL 原本也在这份"故意不拦"清单里（命令输错/
 -- 权限不足被拒绝），用户已确认改为拉黑——不再保留"谁在尝试敏感命令"
@@ -2095,6 +2190,15 @@ VALUES
 -- 但那要先给它配 syslog_rule 和事件码，比直接拦麻烦
 ('SYSMGR-2-SERVICE_CRASHED', 'mnemonic', '', 0, 1,
  '进程崩溃(signal 11段错误)。本次自行决定屏蔽，txt里没有这条，想恢复改enabled=0'),
+-- 崩溃之后存 core 的两个失败步骤，11-30 缺口清单里各出现 1 条，同毫秒同设备：
+--   %SYSMGR-3-CORE_OP_FAILED:   Core operation failed: mcore script returned 512.
+--   %SYSMGR-2-CORE_SAVE_FAILED: PID 30068 ... sysmgr_logmgr ... failed for srv, ret = 2
+-- 正文里的 PID 是变量、不是对象，抽不出指纹；而且上层崩溃 SERVICE_CRASHED
+-- 已经拉黑，只留这两个"存 core 失败"没有任何回溯价值。要恢复先放开上面那行
+('SYSMGR-3-CORE_OP_FAILED', 'mnemonic', '', 0, 1,
+ '崩溃后处理core的脚本执行失败。伴生日志，上层崩溃SERVICE_CRASHED已拉黑'),
+('SYSMGR-2-CORE_SAVE_FAILED', 'mnemonic', '', 0, 1,
+ '崩溃后存core的命令失败。伴生日志，正文只有PID无对象'),
 ('DHCP/5/WAITOFFER_TIMEOUT', 'mnemonic', '', 0, 1,
  '设备自身DHCP客户端超时。真失联轮询监控会先报，这条自己不构成故障'),
 ('SYSMIB/4/CLKCHANGE', 'mnemonic', '', 0, 1,
@@ -2256,22 +2360,21 @@ VALUES
 -- 又一批同一台设备(csw1_corp_cq_m19)开机自检留痕，和上面6条同族：
 -- 聚合口创建、风扇/电源自检OK、板卡/主控/VDC上线、syslogd重启、
 -- 命令退出配置视图
+--
+-- 2026-12-03 修正：FAN_STATUS / FANMOD_FAN_OK / PS_STATUS / MOD_STATUS /
+-- ACTIVE_SUP_OK 五条移出黑名单。理由不是"启动留痕"判断错了，而是这五条
+-- 不止在启动时打：PS_STATUS 带 PS_OK/PS_SHUT 两种状态，10.39.240.117
+-- 在 11-28 一天内多次 SHUT/OK 翻转；FAN/MOD/Sup 同理是模块级状态播报。
+-- 改为映射 PSU_FAIL/PSU_OK（事件码语义就是电源/风扇/板卡故障），
+-- 见上面 cisco_nx 硬件状态那一节
 ('ETH_PORT_CHANNEL-5-CREATED', 'mnemonic', '', 0, 1,
  '聚合口创建留痕，配置操作记录，不是故障'),
 ('PLATFORM-5-FAN_DETECT', 'mnemonic', '', 0, 1,
  '风扇模块检测到，设备启动自检留痕'),
-('PLATFORM-5-FAN_STATUS', 'mnemonic', '', 0, 1,
- '风扇状态上报(样例是FAN_OK)，设备启动自检留痕'),
-('PLATFORM-2-FANMOD_FAN_OK', 'mnemonic', '', 0, 1,
- '风扇模块正常，设备启动自检留痕'),
-('PLATFORM-5-PS_STATUS', 'mnemonic', '', 0, 1,
- '电源状态上报(样例是PS_OK)，设备启动自检留痕'),
 ('PLATFORM-5-PS_FOUND', 'mnemonic', '', 0, 1,
  '电源模块检测到，设备启动自检留痕'),
-('PLATFORM-2-PS_OK', 'mnemonic', '', 0, 1,
- '电源正常，设备启动自检留痕'),
-('PLATFORM-2-PS_FANOK', 'mnemonic', '', 0, 1,
- '电源内置风扇正常，设备启动自检留痕'),
+-- PLATFORM-2-PS_OK / PS_FANOK 已移出黑名单，改为 syslog_rule 的 PSU_OK
+-- 恢复规则（见上面 cisco_nx 电源故障一节），否则电源告警关不掉
 ('PLATFORM-2-PS_RED_MODE_CHG', 'mnemonic', '', 0, 1,
  '电源冗余模式变化，现网样例是启动后变成non-redundant（单电源在位），非故障状态播报'),
 ('PLATFORM-4-PFM_PS_RED_MODE_CHG', 'mnemonic', '', 0, 1,
@@ -2280,10 +2383,8 @@ VALUES
  '模块从主分区启动，设备启动过程留痕'),
 ('CARDCLIENT-2-FPGA_BOOT_PRIMARY', 'mnemonic', '', 0, 1,
  'FPGA从主分区启动，设备启动过程留痕'),
-('MODULE-5-ACTIVE_SUP_OK', 'mnemonic', '', 0, 1,
- '主控板上线正常，设备启动过程留痕'),
-('PLATFORM-5-MOD_STATUS', 'mnemonic', '', 0, 1,
- '板卡状态上报(样例是MOD_STATUS_ONLINE/OK)，设备启动自检留痕'),
+-- MODULE-5-ACTIVE_SUP_OK / PLATFORM-5-MOD_STATUS 已移出黑名单，
+-- 见上面 cisco_nx 硬件状态那一节（主控/板卡状态按整机问题记录）
 ('VDC_MGR-2-VDC_ONLINE', 'mnemonic', '', 0, 1,
  'VDC上线完成，设备启动过程留痕，和VDC_MGR-5-VDC_STATE_CHANGE同族'),
 ('VDC_MGR-5-VDC_HOSTNAME_CHANGE', 'mnemonic', '', 0, 1,
@@ -2508,7 +2609,86 @@ VALUES
 -- cisco 同族的 ETHPORT-5-IF_BANDWIDTH_CHANGE 已拉黑，一致处理。
 -- 代价：丢掉"聚合口当前带宽"这条线索，但 ports 表能查到成员口状态
 ('IFNET/6/IF_INFO_CHANGE', 'mnemonic', '', 0, 1,
- '华为Eth-Trunk带宽变化(20G->10G)，成员口掉线的伴生播报，真故障已由IF_DOWN覆盖。同族ETHPORT-5-IF_BANDWIDTH_CHANGE已拉黑');
+ '华为Eth-Trunk带宽变化(20G->10G)，成员口掉线的伴生播报，真故障已由IF_DOWN覆盖。同族ETHPORT-5-IF_BANDWIDTH_CHANGE已拉黑'),
+-- ===== 2026-12-01 本批新增 4 条 =====
+--
+-- SSH 登录失败三条：**推翻了本文件里"失败/拒绝类要能看见"的既有决定**。
+-- 用户明确要求全部拉黑，不接 LOGIN_FAIL。和 AUTHPRIV-3-SYSTEM_MSG
+-- (pam_aaa 密码认证失败) 那次是同一个判断，这次范围扩到 SSH 一族。
+--
+-- 代价说清楚：现在**没有任何一条规则在喂 LOGIN_FAIL**（原来只有
+-- fortinet logid 0100032003 和一条无 mnemonic 的 fuzzy 规则），交换机侧
+-- 的暴力破解/密码喷洒从告警库看不见了，只能登设备 display logbuffer
+-- 或查 ES 归档。上面"故意不拦的 12 条"（SHELL/SSHS 失败类）目前仍
+-- 落 UNKNOWN_MNEMONIC，按这次的口径它们也该拉黑，但不在本批范围，
+-- 等它们再出现在缺口清单时一并处理。
+--
+-- 两条是登录失败本体，一条是设备自己的限频汇总：
+--   SSH/5/SSH_USER_LOGIN_FAIL   '(ServiceType=SSH, FailedReason=TCP disconnect
+--                                from client, UserName=Could not extract user name)'
+--   SSH/4/SSH_FAIL              '(IP=172.25.10.27, UserName=, Times=1,
+--                                FailedReason=Failed to negotiate the key
+--                                exchange algorithm)' —— 算法协商失败，和已拉黑的
+--                                SSH-3-NO_MATCH / SSHS/6/SSHS_ALGORITHM_MISMATCH
+--                                同性质，是版本能力问题不是攻击
+--   SSH/5/SSH_USER_LOGIN_FAIL_SCHD  'Failed to login through SSH 1 time(s) in
+--                                last 1 minute(s)' —— 不是独立事件，是设备对上面
+--                                那条的限频汇总，同 INFO/4/SUPPRESS_LOGINFO
+--
+-- 三条样例全部来自 rsw1_poe_corp_hz_m08/m09（办公网 PoE 接入），
+-- 20 条量里 8+8+4，源 IP 是内网 172.25.10.27，不是外部扫描。
+('SSH/5/SSH_USER_LOGIN_FAIL', 'mnemonic', '', 0, 1,
+ 'SSH登录失败(华为/H3C写法)。原则上是安全审计信号，用户已明确要求按噪声拉黑，拉黑后交换机侧爆破只能查设备本机日志'),
+('SSH/4/SSH_FAIL', 'mnemonic', '', 0, 1,
+ 'SSH登录失败(华为另一种写法，带IP/UserName/Times/FailedReason)。样例FailedReason是算法协商失败，同族SSH-3-NO_MATCH已拉黑，用户已确认整档拉黑'),
+('SSH/5/SSH_USER_LOGIN_FAIL_SCHD', 'mnemonic', '', 0, 1,
+ 'SSH登录失败的限频汇总("1 time(s) in last 1 minute(s)")，不是独立事件，同INFO/4/SUPPRESS_LOGINFO性质'),
+-- NX-OS 启动阶段的配置回放控制播报，正文是固定串 'System ready'，
+-- 一个可变字段都没有、抽不出对象。同族 ASCII-CFG-2-CONFIG_REPLAY_STATUS
+-- 在 log_ignore.txt 第 306 行，老系统也判过噪声（本条在第 307 行）。
+-- 现网 1 条，是设备重启自检留痕，和已拉黑的 SYSLOG/6/SYSLOG_RESTART、
+-- LOG-6-SYSTEM_MSG 同一批次的伴生日志
+('ASCII-CFG-2-CONF_CONTROL', 'mnemonic', '', 0, 1,
+ 'NX-OS启动阶段配置回放控制播报，正文固定串System ready无可变字段，设备重启自检留痕'),
+-- ===== 2026-12-01 第二批：断掉 LOGIN_FAIL 的两条喂料，并删掉它的规则 =====
+--
+-- 用户要求"不需要看 LOGIN_FAIL"。上一批拦掉三条 SSH 失败后，这个码还剩
+-- 两条规则在喂（syslog_rule 里 fortinet logid 0100032003 和那条 mnemonic=''
+-- 的 fuzzy 规则），这批把两条的料源一起断掉。
+--
+-- **两条 syslog_rule 已直接删除**（见上面 syslog_rule 种子数据那两处注释），
+-- 不按别处"规则留着当开关"的做法 —— 这个码用户明确不要，留着只会让查表的
+-- 人看到"有规则没数据"。要重新接就重新加规则，正文样例在下面两条的 descr 里。
+--
+-- 黑名单这两条必须留着：删了的话这些日志会重新落 UNKNOWN_MNEMONIC 缺口清单。
+--
+-- 1) FortiGate 侧。mnemonic 取 logid（l1_prepare 第三条正则），
+--    scope='mnemonic' 走 O(1) dict，不进 message 线性扫那串
+('0100032003', 'mnemonic', '', 0, 1,
+ 'FortiGate管理员登录失败(logid)，正文"Administrator admin login failed from ssh"。用户要求不看LOGIN_FAIL，原规则已删'),
+-- 2) sshd 侧。这条报文剥不出 mnemonic（'sshd[1234]: authentication failure
+--    for admin'，没有 %FACILITY-SEV-NAME: 结构），dict 查不到，只能走
+--    scope='message' 全文子串。这是 message 那串的第 9 条。
+--
+--    pattern 用裸短语不加 'for'：pam 的常见写法是分号续写
+--    'authentication failure; logname= uid=0 ...'，加了 'for' 会漏掉它，
+--    而漏掉就是照旧落缺口清单。ignore_case=1 覆盖首字母大写的变体
+--    （'last message repeated' 那条本来就是 ignore_case=1，needs_lower
+--    已经是 True，这条不额外增加 lower() 开销）。
+--
+--    代价：这是全文匹配，作用面比原 fuzzy 规则宽 —— 原规则 mnemonic=''，
+--    只对剥不出 mnemonic 的报文生效；这条对所有报文生效。以后要是给
+--    802.1X / RADIUS 认证失败配规则，而那类正文里也带 'authentication
+--    failure'，日志会在 L2 就被丢掉、到不了 L3。核实过 log_config.txt /
+--    log_ignore.txt / 本文件，现在没有任何已知厂商日志用这个短语，
+--    所以是理论风险；真撞上了就把 pattern 收紧成带 'sshd' 前缀的形式
+('authentication failure', 'message', '', 1, 1,
+ 'sshd/pam登录认证失败(无mnemonic，走全文匹配)，正文"sshd[1234]: authentication failure for admin"。用户要求不看LOGIN_FAIL，原fuzzy规则已删。作用面比原规则宽，配802.1X/RADIUS认证规则前先回看这条'),
+-- 华为端口拥塞风险预警，正文只报端口名，无丢包数/利用率等可变字段，
+-- 纯风险提示非检测结果。老系统(log_ignore.txt:25, 'QOS/4/CONGESTIONRISK'
+-- 少打一个E)也判了拉黑，同mnemonic
+('QOSE/4/CONGESTIONRISK', 'mnemonic', '', 0, 1,
+ '端口拥塞风险预警，正文只有端口名无数值依据，纯提示非检测结果');
 
 -- ============================================================
 -- 种子数据：L8 静默规则模板（三条，全部 enabled=0）
@@ -2570,206 +2750,3 @@ SELECT '^10[.]19[.]19[.]', '', '', '', '', 0,
   FROM DUAL
  WHERE NOT EXISTS (SELECT 1 FROM syslog_mute_rule
                     WHERE descr LIKE '模板-机房静默%');
-
--- ============================================================
--- 历史升级记录（本文件已不需要，留给不能重建的生产库）
---
--- 下面这些 ALTER 原来挂在文件末尾，是因为 CREATE TABLE IF NOT EXISTS
--- 对已存在的表什么都不做，新加的列和索引得手工补。本文件改成先删再建
--- 之后，上面的 CREATE 已经是最终结构，这些语句一句都不用执行。
---
--- 留着是因为生产库不能 DROP。那边要对齐结构，按下面逐条 ALTER：
---
---   1) alarm_log：去掉 log_date、加 is_read
---      ALTER TABLE alarm_log
---          ADD COLUMN is_read TINYINT NOT NULL DEFAULT 0
---              COMMENT '1=已读，排查时标记看过的日志',
---          ADD INDEX idx_ingest_ts (ingest_ts),
---          DROP INDEX idx_log_date,
---          DROP COLUMN log_date;
---      清理改成按 ingest_ts 删，idx_ingest_ts 必须先建起来 ——
---      idx_fingerprint_ts 是复合索引、fingerprint 在前，按 ingest_ts
---      单独做范围扫用不上它，少这个索引清理会扫全表。
---
---   2) alarm_list：加两个静默标记（L8 从三档收窄成只有 mute 时加的）
---      ALTER TABLE alarm_list
---          ADD COLUMN muted TINYINT NOT NULL DEFAULT 0
---              COMMENT '1=被L3静默规则压住，不发通知。窗口过了自动恢复',
---          ADD COLUMN mute_rule_id BIGINT NOT NULL DEFAULT 0
---              COMMENT '命中的syslog_mute_rule行，0=没被静默',
---          ADD INDEX idx_muted (muted);
---
---   3) 删掉旧的 syslog_suppress_rule。drop 改用 syslog_black_list 在 L2
---      截，depend 本轮不做。L8 还没实现过，旧表里应该是空的：
---      SELECT count(*) FROM syslog_suppress_rule;   -- 先确认是 0
---      DROP TABLE syslog_suppress_rule;
---
---   4) syslog_rule 补 uniq_match 唯一键。种子数据不再写 rule_id，少了这个
---      键 INSERT IGNORE 就不去重，补丁重跑会插出多份一样的规则（功能上不
---      致命，判据相同命中结果一样，但表会越跑越脏，改正则时要改好几行、
---      漏一行就有旧行还在生效）。
---      建键前先确认没有重复行，有的话 ADD UNIQUE KEY 会直接失败：
---      SELECT vendor, mnemonic, match_type, pattern, body_match, count(*) c,
---             group_concat(rule_id) ids
---        FROM syslog_rule GROUP BY 1,2,3,4,5 HAVING c > 1;
---      按 ids 保留最小那个、删掉其余，然后：
---      ALTER TABLE syslog_rule
---          ADD UNIQUE KEY uniq_match (vendor, mnemonic, match_type,
---                                     pattern, body_match);
---      这一句也在 sql/patch_20261113_poe_fan_misc.sql 里，执行过那个补丁
---      的环境不用再执行。
---
---   5) syslog_event 删掉旧的 severity 列（级别已搬到 syslog_severity_rule）
---      ALTER TABLE syslog_event DROP COLUMN severity;
---      不删也能跑，代码不再读这一列，只是留着会让人以为还在用。
---      删之前对一遍两边是否一致，有出入的说明定级规则漏配了：
---      SELECT e.event_code, e.severity AS 旧级别, r.severity AS 新级别
---        FROM syslog_event e
---        LEFT JOIN syslog_severity_rule r
---               ON r.event_code = e.event_code
---              AND r.ip_reg = '' AND r.sysname_reg = ''
---       WHERE r.severity IS NULL OR r.severity <> e.severity;
---      查出来的行分两类：新级别为空且旧级别是 3 的，由 '*' 兜底，正常；
---      其余的要在 syslog_severity_rule 里补一行。
---
---   6) alarm_list 补 L4 富化已查到、但 L9 原来没落库的四列。
---      alarm_object 是 L3 抽的原始识别对象（参与指纹，不能改），
---      object_name / object_alias 是 L4 在此基础上查到的归一化名字和
---      可读描述，目前只有接口对象会填（ports.if_name / ports.alias）：
---      ALTER TABLE alarm_list
---          ADD COLUMN vendor VARCHAR(30) NOT NULL DEFAULT ''
---              COMMENT '设备厂商，L4富化时按devices.vendor原值写入，排查用',
---          ADD COLUMN hardware VARCHAR(100) NOT NULL DEFAULT ''
---              COMMENT '设备型号，L4富化时按devices.hardware写入，排查用',
---          ADD COLUMN object_name VARCHAR(100) NOT NULL DEFAULT ''
---              COMMENT '对象归一化识别名，目前只有接口会填（ports.if_name全名），其它对象类型留空',
---          ADD COLUMN object_alias VARCHAR(200) NOT NULL DEFAULT ''
---              COMMENT '对象人类可读描述，目前只有接口会填（ports.alias接口描述），其它对象类型留空';
---      只补新字段，不回填历史行 —— 老告警这几列留空，不影响
---      state/severity 等既有逻辑，看板上显示为空即可。
--- ============================================================
-
--- ============================================================
--- 死码清单：有规则有定级，但被 L2 黑名单挡在前面，永不命中
---
--- 这几个事件码的 syslog_rule / syslog_severity_rule 都还在表里，但它们的
--- mnemonic 全部进了 syslog_black_list，日志在 L2 就被丢了，到不了 L3。
--- 所以它们现在是死码 —— 查 alarm_log 永远查不到。
---
---   NTP_DROP          DAEMON-3-SYSTEM_MSG
---   DHCP_TIMEOUT      DHCP/5/WAITOFFER_TIMEOUT
---   CLOCK_CHG         SYSMIB/4/CLKCHANGE
---   CERT_EXPIRED      PKI/4/LOCAL_EXPIRED
---
--- IF_ATTR_CHG 已不再是死码：ETHPORT-5-SPEED / IF_DUPLEX /
--- IF_RX_FLOW_CONTROL / IF_TX_FLOW_CONTROL 四条确实还被黑名单挡着，但
--- 新加的 ETHPORT-5-IF_HARDWARE 兜底行（插模块方向）没被拦，会落到这个码上
---   BUFFER_THRESHOLD  被 scope=message 的 BUFFER_THRESHOLD_EXCEEDED 拦下。
---                     它那条 syslog_rule 是批量规则（mnemonic=''，pattern
---                     对剥出的 mnemonic 串做子串匹配，2026-11-30 _pick
---                     加了这层兜底），所以规则行的 mnemonic 为空，下面那条
---                     按 mnemonic 关联的自查 SQL 查不到它，要单独看：
---                     SELECT * FROM syslog_rule
---                      WHERE event_code='BUFFER_THRESHOLD';
---                     SELECT * FROM syslog_black_list
---                      WHERE scope='message'
---                        AND pattern='BUFFER_THRESHOLD_EXCEEDED';
---
--- 为什么留着不删：黑名单那一行就是开关。想重新看某一类，把
--- syslog_black_list 里对应的 pattern 改 enabled=0，L3 的规则和定级原样
--- 生效，立刻恢复识别 —— 不用重新配正则、重新核对现网正文。
--- 反过来，删掉规则就得从头配一遍，而配错正则是这套表最容易踩的坑
--- （DEV/1/FAN 那次就是 mnemonic 写错，白配一轮）。
---
--- 代价是查表的人会看到"有规则却没有数据"的事件码，所以写在这里。
--- 想确认某个事件码是不是死码：
---
--- SELECT r.event_code, r.mnemonic,
---        (SELECT b.enabled FROM syslog_black_list b
---          WHERE b.scope='mnemonic' AND b.pattern = r.mnemonic
---          LIMIT 1) AS 黑名单状态
---   FROM syslog_rule r
---  WHERE r.event_code = 'DHCP_TIMEOUT';
---
--- 黑名单状态=1 说明这条 mnemonic 被拦；一个事件码下所有 mnemonic 都是 1
--- 才是死码（IF_ATTR_CHG 要四条都看）。
--- ============================================================
-
--- ============================================================
--- 执行后自查：8 张表都在、种子数据条数对得上
---
--- SELECT table_name, table_rows FROM information_schema.tables
---  WHERE table_schema='netops'
---    AND table_name IN ('syslog_black_list','syslog_rule','syslog_event',
---                       'syslog_severity_rule','syslog_mute_rule',
---                       'syslog_alarm_state','alarm_list','alarm_log');
---
--- 种子数据应为（2026-11-30 重新扫本文件核对，不是在旧数上做加减）：
---   syslog_black_list   207  （11-19 的 203 + 本批 4：PS_RED_MODE_RESTORED /
---                              LAGG_INACTIVE_PHYSTATE / NTP_CHANGE_LEAP /
---                              IFNET/6/IF_INFO_CHANGE）
---   syslog_rule         121  （11-19 的 109 + 本批 12）
---   syslog_event         44  （含 3 个兜底码；IF_FLAP / LAG_DOWN / LAG_UP /
---                              LAG_MEMBER_CHG / BFD_SESSION_CHG 已删除，
---                              BFD_DOWN / BFD_UP / SFP_WARN /
---                              SFP_WARN_CLEAR / MLAG_KEEPALIVE_DOWN /
---                              MLAG_KEEPALIVE_UP / SFP_UNQUALIFIED /
---                              KERNEL_FAULT 新增）
---   syslog_severity_rule  33  （其中 1 条 enabled=0 停用示例：BGP_UP）
---   syslog_mute_rule      3  （全部 enabled=0，不静默任何告警）
---   其余三张表是数据表，重建后为空
---
--- SELECT count(*) FROM syslog_black_list;      -- 207
--- SELECT count(*) FROM syslog_rule;            -- 121
--- SELECT count(*) FROM syslog_event;           -- 44
--- SELECT count(*) FROM syslog_severity_rule;   -- 33
--- SELECT count(*) FROM syslog_mute_rule;       -- 3
---
--- 黑名单里 199 条是 scope=mnemonic、8 条是 scope=message。
--- 其中一部分 mnemonic 对应的 syslog_rule 仍在表里但永不命中
--- （见上面"死码清单"）。这不是配置错误，是故意留的开关
--- SELECT count(*) FROM syslog_black_list WHERE enabled=1;   -- 207
---
--- scope=message 这 8 条每条日志都要线性扫，实测 3 条约 0.1us、
--- 剥一次 mnemonic 是 0.41us，所以现在这个量级可以忽略。
--- 这一串要保持小：100 条就是 3.4us（8 倍剥 mnemonic），
--- 能按 mnemonic 配的一律别放这里
--- SELECT pattern FROM syslog_black_list WHERE scope='message';
---
--- 全局兜底定级规则必须存在，少了它加载时会打 error：
--- SELECT * FROM syslog_severity_rule
---  WHERE event_code='*' AND ip_reg='' AND sysname_reg='';
---
--- 确认没有启用中的静默规则，应返回 0：
--- SELECT count(*) FROM syslog_mute_rule WHERE enabled=1;
--- ============================================================
-
--- ============================================================
--- 升级：ignore 命中的事件改为写 alarm_list（status=5）
---
--- 之前的行为：L5 定级规则 action=ignore 判定不告警时，L7 直接返回、
--- 不进状态机，L9 因为 notify=False 整个跳过——事件照常走 L6 写了
--- alarm_log，但 alarm_list 没有对应行，变成查不到的孤儿数据
--- （alarm_log 只留 7 天，7 天内想回看"这条口的 ignore 规则到底
--- 命中了几次"都没有入口）。
---
--- 改成和 mute 一样的思路：ignore 命中也按指纹聚合写 alarm_list，
--- 只是 state 固定是 idle（不开告警，没有"活跃"这回事）、status 固定
--- 是 5（系统规则判定忽略，和人工操作的 0~4 分开），L9 不推通知。
---
--- 不是表结构变更，是列注释和合法取值范围的变化，不需要 ALTER 加列。
--- 已经建过 alarm_list 的环境，想同步列注释（纯描述性，不影响功能）
--- 可以手工执行：
---
--- ALTER TABLE alarm_list
---     MODIFY COLUMN state VARCHAR(10) NOT NULL DEFAULT 'open'
---         COMMENT 'open=告警中 clear=已恢复 idle=ignore判定不告警，没有活跃状态',
---     MODIFY COLUMN status VARCHAR(1) NOT NULL DEFAULT '0'
---         COMMENT '处理状态 0待处理1已确认2已处理3忽略4屏蔽5系统判定忽略，5由L9写入非人工操作';
---
--- 不改注释也能跑——代码不读列注释，只是看着容易把 status=5 和
--- status=3（人工忽略）搞混。前端的处理状态下拉（current_alarm.vue
--- 的 statusOptions/typeOptions）要分开看：typeOptions 是人工处理表单
--- 可选值，不应该出现 5（人不该手动把一条告警标成"系统判定忽略"）；
--- statusOptions 是筛选条件，应该加上 5 才能按它筛出这类事件。
--- ============================================================
