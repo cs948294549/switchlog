@@ -41,6 +41,8 @@ from utils.logger import setup_logger, LOG_DIR
 from utils.stats import stats
 from pipeline.runner import Runner
 from pipeline import l7_state_machine
+from core.scheduler import scheduler
+from tasks.task_manager import task_manager
 
 logger = logging.getLogger(__name__)
 
@@ -486,6 +488,15 @@ def run_service(args):
         stop_event.set()
         return 1
 
+    # 定时任务（目前只有清理过期告警），不影响收包主流程——
+    # 注册失败只记日志，不阻止服务起来
+    try:
+        task_manager.register_all_tasks()
+        scheduler.start()
+        logger.info("定时任务调度器已启动")
+    except Exception as err:
+        logger.error("定时任务调度器启动失败：%s", err)
+
     logger.info("switchlog 已启动，worker %s 个，按下 Ctrl+C 停止", args.workers)
     try:
         while not stop_event.is_set():
@@ -498,6 +509,11 @@ def run_service(args):
         runner.stop()
         for worker in workers:
             worker.join(timeout=3)
+        try:
+            task_manager.stop_all_tasks()
+            scheduler.shutdown(wait=False)
+        except Exception as err:
+            logger.error("定时任务调度器停止失败：%s", err)
         logger.info("switchlog 已停止（累计收 %s，丢弃 %s，异常 %s）",
                     stats.snapshot()["received"], stats.snapshot()["dropped"],
                     stats.snapshot()["errors"])
