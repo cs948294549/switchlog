@@ -567,6 +567,11 @@ VALUES
 -- ADJCHANGE 另打一条，混在一起会把"配置错"报成"链路断"
 ('BGP_MD5_SET_FAILED', 'stateless', 'peer',  21600, 1, '',
  'BGP邻居MD5口令下发失败。配置问题，到该peer的会话带不了认证，可能一直起不来'),
+-- OSPF 这对码从定下来到 2026-12-20 之前，syslog_rule 里一条规则都没有，
+-- 一直空转。本次改动补上 '*' + OSPF-5-ADJCHG 的 to DOWN / to FULL 两条，
+-- 它们才开始有日志落上来。其他厂商写法（H3C 的 OSPF/5/OSPF_NBR_CHG、
+-- 华为的 OSPF/3/NBR_DOWN_REASON 等，见 sql/log_config.txt 第 727-738 行）
+-- 现网还没进缺口清单，出现时按同样的 peer 口径补规则归到这两个码
 ('OSPF_DOWN',      'raise',     'peer',      21600, 1, 'OSPF_UP',
  'OSPF邻居down'),
 ('OSPF_UP',        'clear',     'peer',      21600, 1, '',
@@ -603,8 +608,9 @@ VALUES
 -- 真正的拦截在 syslog_suppress_rule 配 drop，不靠这里 enabled=0 关
 --
 -- BFD_SESSION_CHG 已删除（本次改动）：原来接 SESSION_CREATED / REMOVED /
--- MOVED / STATE_UP 四条。STATE_UP 拆去了新的 BFD_UP，剩下三条过程记录按
--- 用户确认直接进 syslog_black_list 在 L2 拦掉，没有日志会落到这个码上了。
+-- MOVED / STATE_UP 四条。STATE_UP 拆去了新的 BFD_UP；CREATED / MOVED 按
+-- 用户确认直接进 syslog_black_list 在 L2 拦掉；REMOVED 后来又改回 raise，
+-- 落 BFD_DOWN（见 syslog_rule 里 BFD 那节）。这个码已没有任何日志会落上。
 -- 线上库是 DELETE 掉这一行（本文件的 INSERT IGNORE 对已存在的行不生效）。
 ('IF_ATTR_CHG',     'stateless', 'interface', 600, 1, '',
  '速率/双工/流控变化，端口up的伴生日志（一次up刷四条），建议配黑名单'),
@@ -749,12 +755,13 @@ VALUES
 -- END: PANIC REPORT GENERATED），给长避免同一次故障拆成多段
 ('KERNEL_FAULT',     'stateless', 'none',      3600, 1, '',
  '内核级故障：soft lockup(某CPU核被卡住不放)或kernel panic/hung tasks。控制面卡死，期间协议报文可能超时'),
--- 源MAC和本地VRRP/HSRP虚拟IP冲突。object_type=none、object_regex留空：
--- 按用户要求不拆VLAN/port-channel，一台设备一次冲突算一条，不按接口拆
--- 成多条（一次冲突可能牵连多个port-channel成员口分别触发）。
+-- 源MAC和本地 IP 冲突（实体 IP 或 VRRP/HSRP 虚拟 IP 都算）。
+-- object_type=none、object_regex留空：按用户要求不拆VLAN/port-channel、
+-- 也不抽冲突的 IP，一台设备一次冲突算一条，不按接口拆成多条（一次冲突
+-- 可能牵连多个port-channel成员口分别触发）。
 -- stateless：没有对应的恢复日志
 ('ARP_VADDR_CONFLICT', 'stateless', 'none',    600,  1, '',
- '源MAC地址和本地VRRP/HSRP虚拟IP冲突，真实检测结果而非周期性提示'),
+ '源MAC地址和本地IP(实体或VRRP/HSRP虚拟)冲突，真实检测结果而非周期性提示'),
 -- 华为CPU保护策略生效丢包，正文带Queue0~3各自的DropNumber，是具体
 -- 检测结果。和PKT_DISCARD（接口转发丢包）不是同一层面，不并入：
 -- 那个是转发面输出丢包，这个是控制面CPU队列丢包，两者可能同时发生
@@ -1005,12 +1012,43 @@ VALUES
 ('cisco_nx', 'ETHPORT-5-IF_HARDWARE', 'exact', '', '',
  'IF_ATTR_CHG', 'Interface\\s+([^\\s,(]+)', 200,
  'hardware type changed to 25G，模块插回去。兜底行不写body_match，以后出现40G/100G等写法一样命中'),
-('cisco_nx', 'LINEPROTO-5-UPDOWN', 'exact', '', 'changed state to down',
+-- 链路协议层。vendor 从 cisco_nx 放宽成 '*'（2026-12-20 改动）：现网
+-- IOS 设备也发这条，正文和 NX-OS 一字不差（只是接口名写
+-- GigabitEthernet0/0 而不是 Ethernet1/38），原来的正则直接能抽。
+-- 收窄在 cisco_nx 的代价是 IOS/IOS-XE 那批全落 UNKNOWN_MNEMONIC。
+-- 改 vendor 等于改匹配身份（在 uniq_match 五列里），线上走 UPDATE 不是
+-- INSERT，rule_id 不变；NX-OS 侧不回归，candidates() 在厂商专属表查空时
+-- 会退 ('*', mnemonic)
+('*', 'LINEPROTO-5-UPDOWN', 'exact', '', 'changed state to down',
  'IF_DOWN', 'on Interface\\s+([^,\\s]+),', 100,
- 'Line protocol on Interface Ethernet1/38, changed state to down'),
-('cisco_nx', 'LINEPROTO-5-UPDOWN', 'exact', '', 'changed state to up',
+ 'Line protocol on Interface Ethernet1/38, changed state to down（IOS写GigabitEthernet0/0，同正则）'),
+('*', 'LINEPROTO-5-UPDOWN', 'exact', '', 'changed state to up',
  'IF_UP', 'on Interface\\s+([^,\\s]+),', 100,
  'Line protocol up'),
+-- IOS 物理层，和上面 LINEPROTO-5-UPDOWN 是同一次翻动的两条日志：现网
+-- 23:51:50 打 LINEPROTO(协议层)、23:51:51 打 LINK-3(物理层)，都指
+-- GigabitEthernet0/0。归同一个事件码、两条抽出同一个接口名 -> 同指纹 ->
+-- 一次翻动只出一条告警。和 cisco_nx 的 ETHPORT-5-IF_DOWN + LINEPROTO、
+-- h3c 的 IFNET/3/PHY_UPDOWN + IFNET/5/LINK_UPDOWN 是同一个套路。
+--
+-- object_regex 不能沿用 LINEPROTO 那条的 'on Interface\s+' —— 本条正文
+-- 没有 'on'，接口名直接跟在 'Interface ' 后面，用的是 ETHPORT-5-IF_DOWN
+-- 那套字符类（排掉空格/逗号/左括号）。
+--
+-- vendor 用 '*'：发这条的设备在 devices.vendor 里登记成 cisco_ios 还是
+-- cisco_xr 未确认，写死一个万一对不上就是哑火。误命中风险为零 ——
+-- IOS-XR 的同类拼成 PKT_INFRA-LINK-3-UPDOWN（log_config.txt 第14行），
+-- 剥出来是另一个 mnemonic，落不到这行。
+--
+-- LINK-5-CHANGED（管理态 down）本批不配，没拿到现网样例。它不会误命中
+-- 下面这行：mnemonic 不同，且正文是 'changed state to administratively
+-- down'，中间插了词，不含 'changed state to down' 这个连续子串
+('*', 'LINK-3-UPDOWN', 'exact', '', 'changed state to down',
+ 'IF_DOWN', 'Interface\\s+([^\\s,(]+)', 100,
+ 'Interface GigabitEthernet0/0, changed state to down。与同秒的LINEPROTO-5-UPDOWN同指纹，合成一条告警'),
+('*', 'LINK-3-UPDOWN', 'exact', '', 'changed state to up',
+ 'IF_UP', 'Interface\\s+([^\\s,(]+)', 100,
+ 'Interface GigabitEthernet0/0, changed state to up，按IF_DOWN的指纹回关'),
 ('cisco_nx', 'ETH_PORT_CHANNEL-5-PORT_DOWN', 'exact', '', '',
  'IF_DOWN', ':\\s+(\\S+)\\s+is\\s+down', 100,
  'port-channel38: Ethernet1/38 is down。对象是成员口，不是LAG'),
@@ -1175,6 +1213,44 @@ VALUES
 ('*', 'BGP-5-ADJCHANGE', 'exact', '', 'Up',
  'BGP_UP', 'neighbor\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
  'neighbor 172.28.2.133 Up'),
+-- ===== OSPF 邻居状态：接上一直空转的 OSPF_DOWN/OSPF_UP（2026-12-20 新增）=====
+--
+-- 这对事件码在 syslog_event 里早就定好了（raise/clear、object_type='peer'、
+-- 窗口 21600），定级表也给了 P1，但在本次改动之前 syslog_rule 里一条规则
+-- 都没有 —— 扫描确认 0 条，也就是说从来没有日志能落上去。本批两条规则
+-- 就是把这对码接上，不是新建码。
+--
+-- 方向靠 body_match 分，两侧抽同一个 Nbr IP -> 同指纹 -> clear 关得掉 raise：
+--   'to DOWN'  -> OSPF_DOWN   from FULL to DOWN, Neighbor Down: Dead timer expired
+--   'to FULL'  -> OSPF_UP     from LOADING to FULL, Loading Done
+-- 大小写照抄现网正文（状态名全大写），body_match 是大小写敏感的子串判断。
+--
+-- object_regex 抽 Nbr 后面的 router-id/邻居IP，和 BGP_DOWN/BFD_DOWN 一样是
+-- peer 型对象。不抽正文里的接口名：一个接口上可以有多个邻居，抽接口会把
+-- 两个邻居的 down 并成一行。
+--
+-- 中间态（to INIT / to EXCHANGE / to LOADING / to 2WAY）本批不配规则：
+-- Cisco 默认的 log-adjacency-changes（不带 detail）只打 to FULL 和 to DOWN
+-- 两种，中间态压根不发。真有设备配了 detail，中间态会落 UNKNOWN_MNEMONIC
+-- 缺口清单，到时按实际条数再决定加码还是拉黑 —— 现在先配就是凭空多一个
+-- 永远不命中的码。注意兜底行也不能配：不带 body_match 的兜底会把中间态
+-- 全吞进某一个方向，比落缺口清单更糟。
+--
+-- 'from 2WAY to DOWN'（邻居彻底消失）和 'Adjacency forced to reset'（手动
+-- clear ip ospf process）都归 OSPF_DOWN：从子串没法可靠区分运维操作和真
+-- 故障，归 raise 侧可接受，恢复的 to FULL 会跟上来关掉。
+--
+-- vendor 用 '*' 不收窄到 cisco_ios：这个拼写本身已经锁死平台 ——
+-- NX-OS 拼 OSPF-5-ADJCHANGE、IOS-XR 拼 ROUTING-OSPF-5-ADJCHG
+-- （log_config.txt 第 730/738 行），剥出来都是另一个 mnemonic，
+-- 落不到这两行，不存在误命中。而发这条的设备在 devices.vendor 里登记成
+-- cisco_ios 还是 cisco_xr 未确认，写死一个万一对不上就是哑火
+('*', 'OSPF-5-ADJCHG', 'exact', '', 'to DOWN',
+ 'OSPF_DOWN', 'Nbr\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
+ 'Process 1, Nbr 172.21.0.10 on GigabitEthernet0/0 from FULL to DOWN, Neighbor Down: Dead timer expired'),
+('*', 'OSPF-5-ADJCHG', 'exact', '', 'to FULL',
+ 'OSPF_UP', 'Nbr\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
+ 'Process 1, Nbr 172.21.0.10 on GigabitEthernet0/0 from LOADING to FULL, Loading Done，按OSPF_DOWN的指纹回关'),
 -- 设备拒绝给邻居下发 MD5 口令（cisco_nx，现网8条刷在同一个peer上）。
 -- 正文：Cannot set MD5 password for peer 172.28.1.162
 -- object 抽 peer IP，和 BGP_DOWN/UP 用同一个表达式，同一场故障里能对齐。
@@ -1187,31 +1263,57 @@ VALUES
 ('cisco_nx', 'ARP-3-DUP_VADDR_SRC_IP', 'exact', '', '',
  'ARP_VADDR_CONFLICT', '', 100,
  'Source address of packet received from 0000.0c9f.f5df on Vlan1503(port-channel4000) is duplicate of local virtual ip, 10.37.32.1'),
--- ===== BFD 本次改动：五条 mnemonic 拆成"状态对 + 拉黑"两部分 =====
+-- 同一个冲突检测的另一种写法：抓到的源MAC占用的是本机实体 IP 而非虚拟 IP
+-- （正文尾巴是 'duplicate of local, 172.25.11.38'，没有 'virtual ip'）。
+-- 归同一个码：同一套 ARP 检测机制、同一类故障（有人在用别人的 IP）；
+-- object_regex 同样留空，与上面那条保持同一份指纹口径
+('cisco_nx', 'ARP-2-DUP_SRC_IP', 'exact', '', '',
+ 'ARP_VADDR_CONFLICT', '', 100,
+ 'arp [4943]  Source address of packet received from d6f7.68e8.6b21 on Vlan1011(port-channel1000) is duplicate of local, 172.25.11.38'),
+-- ===== BFD：状态对 + SESSION_REMOVED 并入 raise 侧，CREATED/MOVED 拉黑 =====
 --
 -- 改之前：
 --   STATE_DOWN                        -> BGP_DOWN（借BGP的指纹）
 --   STATE_UP / CREATED / REMOVED / MOVED -> BFD_SESSION_CHG（过程记录码）
--- 改之后：
+-- 现在：
 --   STATE_DOWN -> BFD_DOWN（raise）    STATE_UP -> BFD_UP（clear）
---   CREATED / REMOVED / MOVED          -> syslog_black_list，L2 拦掉
+--   REMOVED    -> BFD_DOWN（raise）    见下面那条规则
+--   CREATED / MOVED                    -> syslog_black_list，L2 拦掉
 --   BFD_SESSION_CHG 事件码删除
 --
--- 推翻的两个原决定（用户已确认）：
+-- 推翻的三个原决定（用户已确认）：
 --   1. "BFD 掉了就是 BGP 掉了，归同一个码只出一条告警" —— 现在 BFD 有自己
 --      的一对 raise/clear，不再挖 BGP 的指纹。代价：一次 BGP 链路故障会同时
 --      出 BFD_DOWN 和 BGP_DOWN 两条告警（原来合成一条）。换来的是 BFD 能
 --      自动回关 —— 原来 STATE_DOWN 开的那行 BGP_DOWN 只能等 BGP-5-ADJCHANGE
 --      的 Up，BFD 自己恢复了也关不掉。
 --   2. "四条连起来能还原一次邻居震荡的全过程，所以不拉黑" —— 见
---      syslog_black_list 里 BFD 那三条。
+--      syslog_black_list 里 BFD 那两条。
+--   3. "SESSION_REMOVED 是 down 之后的必然结果，不是独立故障，直接拉黑" ——
+--      2026-12-09 dc07/dc05 链路口子上的实例推翻了这条。时间线：
+--        10:30:07 STATE_DOWN(Echo Function Failed) -> BFD_DOWN open
+--        10:30:08 STATE_UP                          -> BFD_UP 把它 clear 掉
+--        10:30:11 ETHPORT IF_DOWN_LINK_FAILURE      -> 端口真断
+--        10:30:14 SESSION_REMOVED                   -> 原来被 L2 丢掉
+--      端口先死的时候 BFD 来不及再发 STATE_DOWN，REMOVED 就是这一层唯一的
+--      "会话已经不在了"的表达。被拦掉之后，告警停在"1 秒前就恢复了"的假
+--      clear 上，看板显示 BFD 正常而链路是断的；而 172.28.2.130 那种没等到
+--      STATE_UP 的，BFD_DOWN 则一直 open 没有收尾信号。两个方向都缺同一类
+--      信息，所以并进 raise 侧，不新建码：
+--        同段内先 Down->Up->Removed，L7 判 ACTION_REOPEN，把这行翻回 open
 --
--- 两条正文抽出的都是 neighbor IP（实测 'BFD session 1090519096 to neighbor
--- 172.28.2.14 on interface Vlan101 has gone down. Reason: Path Down.' 和
--- '... is up.' 都抽出 172.28.2.14）-> 同指纹 -> 关得掉。
+-- 三条正文抽出的都是 neighbor IP（实测 'BFD session 1090519096 to neighbor
+-- 172.28.2.14 on interface Vlan101 has gone down. Reason: Path Down.'、
+-- '... is up.'、'BFD session to neighbor 172.28.2.130 on interface Eth1/7 has
+-- been removed' 都抽出 peer IP）-> 与 STATE_DOWN 同指纹 -> 能收回同一行。
 -- 正文里的 session ID（1090519096）每次不同，不能拿来当对象。
 --
--- 线上库是把这两行的 event_code 从 BGP_DOWN / BFD_SESSION_CHG 改成
+-- 代价（明确记下）：删 BFD 配置、改 neighbor 这类人工操作也会打 REMOVED，
+-- 现在会开一条 BFD_DOWN。真删了配置就不会有 STATE_UP 来关它，需要人工确认。
+-- 如果哪天这类操作在当前现网里量变多，再考虑加 ignored 的时间窗（不能退回
+-- 拉黑 —— 那就又回到本次这个盲区）。
+--
+-- 线上库是把前两行的 event_code 从 BGP_DOWN / BFD_SESSION_CHG 改成
 -- BFD_DOWN / BFD_UP（UPDATE，不是插新行：event_code 不在 uniq_match 里）。
 ('*', 'BFD-5-SESSION_STATE_DOWN', 'exact', '', '',
  'BFD_DOWN', 'neighbor\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
@@ -1219,9 +1321,12 @@ VALUES
 ('*', 'BFD-5-SESSION_STATE_UP', 'exact', '', '',
  'BFD_UP', 'neighbor\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
  'BFD session 1090519100 to neighbor 172.28.2.14 on interface Vlan101 is up.，按BFD_DOWN的指纹回关'),
--- SESSION_CREATED / SESSION_REMOVED / SESSION_MOVED 三条规则已删除（本次
--- 改动），对应 mnemonic 进了 syslog_black_list。和别处"规则留着当开关"的
--- 做法不同：这三条是用户明确要拉黑的过程记录，不保留恢复识别的入口。
+('*', 'BFD-5-SESSION_REMOVED', 'exact', '', '',
+ 'BFD_DOWN', 'neighbor\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', 100,
+ 'BFD session to neighbor 172.28.2.130 on interface Eth1/7 has been removed。会话消失本身就是down：端口先死时STATE_DOWN不会再来，这条是唯一的信号'),
+-- SESSION_CREATED / SESSION_MOVED 两条规则已删除，对应 mnemonic 进了
+-- syslog_black_list。CREATE 是配置下发/邻居起来的伴生记录，MOVED 正文
+-- 只有 session ID 和板卡号；REMOVED 已按上面第 3 条改成 raise 规则。
 ('*', 'ETHPORT-5-SPEED', 'exact', '', '',
  'IF_ATTR_CHG', 'Interface\\s+([^\\s,(]+)', 100,
  '协商速率变化，端口up的伴生日志'),
@@ -1507,6 +1612,12 @@ VALUES
 ('cisco_nx', 'ETHPORT-3-IF_SFP_ALARM', 'exact', '', '',
  'SFP_HEALTH', 'Interface\\s+([^\\s,]+),', 100,
  'Interface Ethernet1/9, High Rx Power Alarm'),
+-- IF_XCVR_WARNING 是同一套 DDM 越限的另一种 mnemonic 写法（IF_SFP_* 的那对
+-- 之外，NX-OS 还会用 XCVR 这个词），正文句式一致 'Interface Ethernet1/4,
+-- High Rx Power Warning'，抽出的对象和上面两条同格式 -> 归同一个码
+('cisco_nx', 'ETHPORT-4-IF_XCVR_WARNING', 'exact', '', '',
+ 'SFP_HEALTH', 'Interface\\s+([^\\s,]+),', 100,
+ 'Interface Ethernet1/4, High Rx Power Warning'),
 -- 非认证/不支持的光模块，两条 mnemonic 归同一个 SFP_UNQUALIFIED。
 -- 不并进 SFP_HEALTH：那个码是 DDM 读数越限（模块在劣化，该换），
 -- 这个是型号不被设备认（资产/采购问题，不一定影响转发）。
@@ -1810,20 +1921,22 @@ VALUES
 -- 只拦某台设备：进 (ip, mnemonic) 那张 dict，不参与全量流量
 ('ETHPORT-5-IF_DOWN_CHANNEL_ADMIN_DOWN', 'mnemonic', '1.1.1.1', 0, 1,
  '该设备成员口人工 shutdown 后持续刷，确认过无影响'),
--- BFD 会话的三条过程记录。这里推翻了之前"移出黑名单、四条连起来能还原
--- 一次邻居震荡的全过程"那个决定（用户已确认）：BFD 的告警价值已经由新拆出
--- 的 BFD_DOWN / BFD_UP 一对 raise/clear 承担（见 syslog_rule 里 BFD 那节），
--- 这三条既不是状态变化、也抽不出稳定对象，留着只是噪声：
+-- BFD 会话的两条过程记录。这里推翻了之前"移出黑名单、四条连起来能还原
+-- 一次邻居震荡的全过程"那个决定（用户已确认）：BFD 的告警价值由 BFD_DOWN /
+-- BFD_UP 一对 raise/clear 承担（见 syslog_rule 里 BFD 那节）。剩下这两条既
+-- 不是状态变化、也抽不出稳定对象，留着只是噪声：
 --   CREATED  'BFD session to neighbor 172.28.2.14 on interface Vlan101 has
 --            been created'  会话建立，配置下发/邻居起来时打
---   REMOVED  '... has been removed'  会话删除，down 之后或删配置时打
 --   MOVED    'BFD session 0x4100003c: Installed on LC 1'  板卡间迁移，
 --            正文里只有 session ID 和板卡号，没有 neighbor IP，抽不出 peer
--- 代价：不再能用五条日志串起来还原震荡过程，只剩 down/up 两个状态点。
+--
+-- REMOVED 已不在这张表里（2026-12-09）。原判"down 之后的必然结果、不是独立
+-- 故障"在端口先死的情况下不成立：STATE_DOWN 不会再来，REMOVED 是 BFD 层
+-- 唯一的信号。已改成 BFD_DOWN 的 raise 规则，详见 syslog_rule 里 BFD 那节。
+-- 代价：删 BFD 配置/改 neighbor 的人工操作也会开一条 BFD_DOWN。
+-- 剩下的代价：只用这两条日志还原不了完整的震荡过程。
 ('BFD-5-SESSION_CREATED', 'mnemonic', '', 0, 1,
  'BFD会话建立，过程记录非状态变化。真正的状态走BFD_UP(SESSION_STATE_UP)'),
-('BFD-5-SESSION_REMOVED', 'mnemonic', '', 0, 1,
- 'BFD会话删除，down之后的必然结果或删配置留痕，不是独立故障'),
 ('BFD-5-SESSION_MOVED', 'mnemonic', '', 0, 1,
  'BFD会话在板卡间迁移，正文只有session ID和板卡号，抽不出neighbor对象'),
 ('LICENSE-6-VIOLATION', 'mnemonic', '', 0, 1,
@@ -1862,9 +1975,10 @@ VALUES
 -- 没有删掉那些 syslog_rule：黑名单这一行就是开关 —— 哪天想重新看某一类，
 -- 把这里对应的行 enabled=0，L3 的规则和定级原样还在，立刻恢复识别。
 -- 规则删了反而要重新配一遍正则。
--- BFD-5-SESSION_REMOVED 本次改动又加回黑名单了（连同 CREATED / MOVED），
--- 位置在上面 LICENSE-6-VIOLATION 之前那一组，不在这一批里 ——
--- 这一批的特点是"规则留着当开关"，BFD 那三条的规则是直接删掉的
+-- BFD-5-SESSION_REMOVED 原来在这一组里（连同 CREATED / MOVED），2026-12-09
+-- 已移出：它改成了 BFD_DOWN 的 raise 规则，见 syslog_rule 里 BFD 那节。
+-- 剩下的 CREATED / MOVED 仍在上面 LICENSE-6-VIOLATION 之前那一组 ——
+-- 那一组的特点是"规则直接删掉、不保留开关"，和这一批"规则留着当开关"不同
 ('DAEMON-3-SYSTEM_MSG', 'mnemonic', '', 0, 1,
  'Nexus守底进程杂项消息，现网见到的是NTP丢弃公网扫描报文。非网络故障'),
 -- 内核杂项消息，和上面 DAEMON-3-SYSTEM_MSG 是同一类大杂烩 mnemonic。
@@ -2020,6 +2134,14 @@ VALUES
  'LLDP邻居up，txt第184行'),
 ('DAEMON-6-LLDP_NEIGHBOR_DOWN', 'mnemonic', '', 0, 1,
  'LLDP邻居down，txt第155/225行'),
+-- 华三 LLDP 邻居增删的另一种写法（LLDP/2/DELREM + LLDP/2/CREREM）。
+-- 2026-12-08 现网 oob1_mdu12_prod_dc05_m01 GE1/0/4 先 DELREM、3 分钟后
+-- CREREM，同 chassis ID 同口，就是邻居老化重建，上面那族说的同一件事。
+-- 老系统的 txt 里没这两条，属于新冒出来的写法
+('LLDP/2/DELREM', 'mnemonic', '', 0, 1,
+ 'LLDP邻居删除(华三写法)，与LLDP/6/LLDP_DELETE_NEIGHBOR同类，对端重启/拔插/老化都刷'),
+('LLDP/2/CREREM', 'mnemonic', '', 0, 1,
+ 'LLDP邻居建立(华三写法)，与LLDP/6/LLDP_CREATE_NEIGHBOR同类'),
 -- ---------- 接口速率变化通知：7 条 ----------
 --
 -- 现网样例（172.26.1.45 的 GE1/0/13）：

@@ -13,6 +13,7 @@ L3(匹配规则)，数据库走真实连接（db.get_rule_db() / db.get_device_d
     python3 test_l1_l3_coverage.py [日志文件 ...]
     不给参数时默认跑 logs/raw_packets.log 和 logs/raw_packets.log.2026-11-14
 """
+import datetime
 import json
 import os
 import sys
@@ -27,13 +28,19 @@ from db import get_rule_db, get_device_db
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_LOG_FILES = [
-    os.path.join(HERE, "logs", "raw_packets.log"),
-    os.path.join(HERE, "logs", "raw_packets.log.2026-12-02"),
-    os.path.join(HERE, "logs", "raw_packets.log.2026-12-01"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-28"),
-    # os.path.join(HERE, "logs", "raw_packets.log.2026-11-27"),
-]
+
+
+def _default_log_files():
+    logs_dir = os.path.join(HERE, "logs")
+    today = datetime.date.today()
+    candidates = [os.path.join(logs_dir, "raw_packets.log")]
+    for i in range(1, 4):
+        date_str = (today - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+        candidates.append(os.path.join(logs_dir, "raw_packets.log.%s" % date_str))
+    return [p for p in candidates if os.path.exists(p)]
+
+
+DEFAULT_LOG_FILES = _default_log_files()
 
 # L1 产出字段契约（pipeline/__init__.py）
 L1_FIELDS = {
